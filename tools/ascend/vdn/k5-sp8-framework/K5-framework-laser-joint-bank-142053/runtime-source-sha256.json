@@ -1,0 +1,24 @@
+{
+  "sample": 142053,
+  "foundation": "K5-framework-final-tail-13011",
+  "tested_source_provenance_sha256": "c6104204d2cb0f3e96f5b5a0e064579a6843d0b0787aff92c8e61bc52ed97c34",
+  "files_sha256": {
+    "cross_step_prefetch.py": "581c875d513bb7a830028d68741c2a4e5b850e77594a92c9dbe683ddaf85d00a",
+    "k5_formal_install.py": "1b244beaa7b1c22d26347c40fe23582ec754310eed66e72ad93616d250189786",
+    "uniform_lo.py": "2cad4791cdc1801434e96e79f2901ed717c5487039baa57f9a3da34b4329ffc8",
+    "uniform_lo_policy.py": "79bbb81eef16eeb7f36689bfbeddf5af4d0687370f30c644837b30e828be2418",
+    "ffn1_host_nz.py": "0b33ed99e9aff184bde012fadd6006bbb838df47f3dcadc04960c9e59f7c73dc",
+    "host_packed_projections.py": "753ca39bf965cfe7240a090e8d4e79cb18bdf408085513c5f0041dd34ac59e1f",
+    "source/vllm_omni/diffusion/models/minimax_h3/vdn_sp.py": "275f3a10a710bc500764933f4d1e930947f8672684bb984587f8ca4e6dad2930",
+    "source/vllm_omni/diffusion/models/minimax_h3/vdnh3.py": "4a5580eae7ff16caf09b2cb823a84c78333a5c2d3cce05cd33c5b22933d78151",
+    "source/vllm_omni/diffusion/models/minimax_h3/vdn_readout_fused.py": "4607f46855db1a19635f363b5545fb84f9bf211e60fd2194ae49e7c9edd23b5d",
+    "source/rsi_observe.py": "cc9277c82c0c443f90b97c74888ffcafe5bda62ee8a523f1ae11d3307c521c7f",
+    "same_service_control.py": "2d37e265c59437a1aa1eafcba6688213c9944dad34b938d947841b73da635866",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_npu_rsi_tileq.py": "a57b4b02382796c8c9c892540aba5badaf581b5a6a7eb0878e724101ac61985e",
+    "source/vllm_omni/diffusion/layers/fused_qk_norm_rope.py": "00983ddacd51d26f19ec977ac149337ca5c67b6385693adffe9a87de06a0d3c8",
+    "source/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py": "f3c66c5e2b612d77298d425713fe4cdf20aac2a79cc2ea44d204f836b0c766c9",
+    "source/vllm_omni/diffusion/models/minimax_h3/minimax_h3_blocks.py": "3cfc33d2a50460ebd13a48de6b54c4776bbf80aaa0ca5dd6aaaeac3d28ce9fd6",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_npu.py": "b1852d43d904a52fd5d20c2b31a666677124a61821b4b282c26f54c9ee14ebfb",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_laser_prepare_banks.py": "b3a09251baf9d5080e4d5cf32a37d3a0e5dcce69d8d8d521769b05b38795431e"
+  }
+}
