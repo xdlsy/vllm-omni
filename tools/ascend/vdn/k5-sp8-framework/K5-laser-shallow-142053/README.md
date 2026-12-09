@@ -1,36 +1,29 @@
-# K5 SP8 候选源码
+# K5 SP8 VDN 优化候选
 
-此覆盖层以 [142053 发布快照](https://github.com/xdlsy/vllm-omni/tree/f9fd652c7a489a78faef8cedf1fe3a0be4123391/tools/ascend/vdn/k5-sp8-framework/K5-framework-laser-joint-bank-142053) 为基线。服务配置、权重及请求使用 [142053 复现指南](https://github.com/xdlsy/vllm-omni/blob/f9fd652c7a489a78faef8cedf1fe3a0be4123391/tools/ascend/vdn/k5-sp8-framework/README.md#复现-142053) 中的 10 秒 Ref2VA 设置。创建新的 `K5-laser-shallow-142053` 实验目录，依次叠加基础 lab 的 `source/`、142053 发布快照和本候选。完整运行时指纹及从 142053 继承的文件见 [清单](runtime-source-sha256.json)，验证步骤见 [progress.md](progress.md)。
+本目录提供从 142053 提取的运行时增量、CPU 测试、Ascend 单卡测试及 Shallow v9 适配源码。从 [progress.md](progress.md) 的前两节开始，仓库源码和本机 Python 环境即可完成预检与 CPU 验证。有获准的单卡资源和可用的 Ascend 软件栈时，可在现有 Pod 或裸机上执行算子级验证。
 
-## 请求选项
+## 请求开关
 
-保留原请求的 `laser_variant: "FULL"`。在控制 JSON 的 `framework_options` 中保留 `K5_LASER_JOINT_BANK`，每次选择一组开关。
-
-| 实验 | 额外开关 | 运行条件 |
+| 候选 | 开关 | 接入条件 |
 | --- | --- | --- |
-| Gate 发送打包 | `K5_FUSED_GATE_PACK` | SP 线性分支，投影的 gate 字段使用同一 BF16 或 FP16 dtype，符合支持的 ND 布局。 |
-| QKV 分块打包 | `K5_TILED_QKV_PACK` | 投影输出是连续的 BF16 或 FP16 token-major 张量。 |
-| 共享 RoPE | `K5_SHARED_ROPE_PLANES` | 在当前 SP forward 的 Block 循环前复用同一份 RoPE 底表。 |
-| Laser 预处理 | `K5_MINDIESD_LASER_PREPROCESS` | MindIE-SD 注册 `mindiesd::la_preprocess`。首次启用时对当前设备和算子做一次 FP16 payload 探针，预热应包含这次探针。 |
-| Laser 索引窗口融合 | `K5_LASER_FUSED_WINDOW_PREP` | `K5_LASER_JOINT_BANK` 产生联合 bank，索引窗口符合布局约束，首次执行使用融合。 |
-| 线性 Shallow v9 | `K5_VDN_SHALLOW` | provider 支持严格原生 features 派发，且接受当前输入。 |
-| 线性 Shallow v9 临时规格 | `K5_VDN_SHALLOW` 和 `K5_VDN_SHALLOW_TEMP_SPEC` | 需要配套的 F70 host/device 扩展及 tiling。 |
+| Gate 发送打包 | `K5_FUSED_GATE_PACK` | SP 线性分支，gate 字段使用同一 BF16 或 FP16 dtype，满足 ND 布局契约。 |
+| QKV 分块打包 | `K5_TILED_QKV_PACK` | 投影输出为连续的 BF16 或 FP16 token-major 张量。 |
+| 共享 RoPE | `K5_SHARED_ROPE_PLANES` | SP forward 中各 Block 使用同一底表，准备出的 cos/sin 提供给 Eagle。 |
+| MindIE-SD Laser 预处理 | `K5_MINDIESD_LASER_PREPROCESS` | 本机注册 `mindiesd::la_preprocess`，真实算子通过 FP16 位模式探针，并有可用的 dense 窗口。 |
+| Laser 索引窗口融合 | `K5_LASER_FUSED_WINDOW_PREP` | 命中 `K5_LASER_JOINT_BANK` 并生成联合 bank；支持的索引窗口首轮走融合。 |
+| Shallow v9 | `K5_VDN_SHALLOW` | 本机 provider 支持严格原生 features 派发，并接受实际输入。 |
+| Shallow v9 F70 临时适配 | `K5_VDN_SHALLOW` + `K5_VDN_SHALLOW_TEMP_SPEC` | 需要相匹配的 host/device 扩展、SoC、几何和 tiling。 |
 
-Laser 从窗口计划选择首个 dense Q，并复用一次 MindIE-SD 预处理产生的层内 K/V。BF16 Q/K 以等宽 FP16 view 搬运后恢复，V 保持 BF16 舍入后转 FP16。算子或布局不匹配、缺少索引所需零行时走基线路径。
+在 142053 的请求控制中，`laser_variant` 为 `FULL`，A 组的 `framework_options` 为 `["K5_LASER_JOINT_BANK"]`。本机已有 H3 服务时，使用该服务支持的开关入口，在同一服务基线上每次开启一项候选。验证实际加载的源码和设备 kernel，确认开关生效。源码位置与验证方法见 [接入本机 H3](progress.md#3-接入本机-h3)。
 
-## Shallow 临时 provider
+## Shallow v9 的构建来源
 
-在 142053 的 rank 6 第 4 步 profiling 可见视频张量 `[70,7,1008,128]` 和文本 K/V `[4800,7,128]`。临时分支要求 F70、H7、S1008、D128、24×42 网格、Ascend910B3 的 20 核配置、K/V 短卷积以及现有 BF16 布局契约。长文本在进入原生算子前沿用带逆矩阵修正的 seed 求解，原生 v9 完成从 alpha 准备到视频 readout。请求数据和设备编号不参与分派。
+先探测本机 provider 的原生 `vdn_forward_from_features`。F70 补丁只适用于与其接口和目录结构匹配的完整 provider 源码。将 `provider_src` 设为该源码根目录，在独立构建副本检查 `git -C "$provider_src" apply --check "$candidate/native/fla-npu-shallow-f70.patch"`。检查通过后，按该 provider 自己的流程编译 host/device 扩展。tiling 生成器 `native/make_shallow_f70_tiling.py` 需要与之配套的 CANN tiling dump 工具、已登记的 F35 spatial 表和目标产物目录，参数以 `--help` 为准。Git 仓库提供候选补丁和生成器，完整 provider、dump 工具、已构建的库和 tiling 表由匹配环境提供。
 
-在私有构建目录使用已归档的 K4 `K4-vdn-full-frontend-1008` 源码和 vendor 版作底座。补丁以该目录为根，设备和 host 改动在 `candidate-src/`，Python 改动在 `model/vendor/fla_npu/`。使用既有 K4 构建流程，沿用 CANN 9.3.0。先用完整 K4 checkout 补足归档里的增量源码，再在构建副本应用补丁。
+已知 F70 临时分支对应 Ascend910B3、20 个 cube 核、CANN 9.3.0、`[70,7,1008,128]`、24×42 网格、K/V 短卷积及 BF16 布局。device 库需导出 `vdn_forward_pipeline_shallow_f70`，host 库需导出 `fla_npu_shallow_f70_abi`，实际设备核应出现 `_Z10VdnShallowIu6__bf16Li9EEv9Addresses`。其他 SoC、CANN 或几何应先记录原生支持情况；临时分支不满足契约时保留现有回退。
 
-```bash
-git apply --check "$candidate/native/fla-npu-shallow-f70.patch"
-git apply "$candidate/native/fla-npu-shallow-f70.patch"
-python "$candidate/native/make_shallow_f70_tiling.py" \
-  get-device-tiling.py model/vendor/fla_npu/ops/vdn/manual_tiling
-```
+## 历史复现
 
-重新编译 K4 的 host 稳定扩展与设备扩展，把新库、生成的稳定扩展指纹和 tiling 放入同一候选 vendor。设备库须导出 `vdn_forward_pipeline_shallow_f70`，host 库须导出 `fla_npu_shallow_f70_abi`。在实验服务的 `PYTHONPATH` 中将该 vendor 放在其他 FLA-NPU 路径前，核对实际导入路径。若库、几何或 tiling 未通过入口校验，回退到基线路径。
+只有要重跑历史 142053 时，才使用 [142053 原始环境、用例及启动设置](https://github.com/xdlsy/vllm-omni/blob/f9fd652c7a489a78faef8cedf1fe3a0be4123391/tools/ascend/vdn/k5-sp8-framework/README.md#复现-142053)。其中的机器目录、容器名称、模型挂载和端口属于当时的部署。目标机器上的路径从其实际配置获取。
 
-本地 CPU 测试覆盖布局、Gloo 收发、索引窗口与重试、MindIE-SD payload 模拟、Shallow 分派和 tiling 二进制字段。以本目录为当前路径执行 `python -m pytest -q`。CANN 编译、NPU replay、设备符号和性能在目标环境验证。
+在具备历史依赖后，在新实验环境中按基础 lab、142053 发布快照、本目录增量的顺序组装运行时。以 [运行时清单](runtime-source-sha256.json) 区分候选与基线继承文件并校验原始字节。

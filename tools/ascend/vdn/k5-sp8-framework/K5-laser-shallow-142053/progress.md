@@ -1,71 +1,137 @@
-# K5 SP8 候选开发进度与 NPU 验证
+# K5 SP8 VDN 跨机器验证指南
 
-本轮从 142053 的 QKV 搬运开始。候选源码已实现并通过 CPU 检查，NPU 编译、算子命中、精度和性能待远端验证。覆盖层和开关见 [候选 README](README.md)，文件指纹见 [运行时清单](runtime-source-sha256.json)。
+从已拉取的 Git 仓库开始。当前发布包含候选源码、测试、清单和 [README.md](README.md)。本轮 Windows 上 27 项候选测试通过，包含双 rank Gloo 和 Triton 函数体的 CPU 模拟；另外核对了 3 种 RoPE 布局。真实 Ascend 编译、HCCL、设备算子命中、服务精度和性能待验证。
 
-Windows CPU 共通过 27 项候选测试。额外核对了 3 种 RoPE 表布局、23 份运行时文件指纹、TILEQ provider 的内置指纹及 Shallow 补丁。Triton kernel 的 CPU 检查通过 Torch 模拟指针读写和运算。
-
-## 开发结果
-
-| 候选 | 代码与 CPU 验证 | 远端验收 |
+| 目标 | 最少需要 | 可交付结果 |
 | --- | --- | --- |
-| Gate 发送打包 | 一个 kernel 生成连续的 peer-major 发送缓冲。两字段和三字段、非连续输入、尾块和独立缓冲通过逐位对照，双 rank Gloo 收发通过。 | 冻结投影结果，验证 HCCL 收发、Eagle 及下游输出，确认 gate 的 ConcatD 与打包 Transpose 被一次 kernel 取代。 |
-| QKV 分块打包 | 独立开关控制投影后的 peer-major 打包，CPU 逐位对照及双 rank Gloo 收发通过。 | 分别测 pack、首次 AlltoAllV 提交时间和整步耗时。 |
-| 共享 RoPE | 复用现有开关，在 Block 循环前物化一次 cos/sin 并供 Eagle 使用。 | 对比多种位置表和 head 配置的 Eagle 输出，确认每步只物化一次。 |
-| MindIE-SD Laser 预处理 | 接入连续 Q 和每层共享 K/V。CPU 模拟覆盖对齐、零行、Q/K 的 FP16 等宽搬运及 65,536 种 FP16 位模式。 | 真实算子通过 payload 探针，冻结输入逐位对比，确认 dense 窗口和共享 bank 命中。 |
-| Laser 索引窗口融合 | 同一 kernel 准备 Q、读取 K/V。CPU 执行 kernel 函数体，覆盖乱序、重复索引、anchor、零行、非连续 Q、不同 Q/KV 长度和非有限值重试。 | 验证真实编译与逐位结果，统计各 rank 命中、回退、窗口准备耗时和显存峰值。 |
-| VDN Shallow v9 | 原生派发和 F70 临时适配源码就绪。CPU 检查了派发、回退、tiling 字段和补丁可应用性。 | 构建 host/device 扩展，核对 ABI、SoC、核数、实际设备符号、长文本 seed 和视频 readout。 |
+| 源码与 CPU 验证 | Git checkout、Python、PyTorch、pytest | 运行时文件指纹、布局逐位比较、回退、CPU Gloo |
+| 单卡算子验证 | 本机可用的 torch_npu、Ascend Triton、调度器分配的 NPU；MindIE-SD 探针另需其已注册扩展 | 本机栈的真实 kernel 编译和逐位对照 |
+| 本机 H3 集成与 A/B | 本机可运行的 H3/VDN、匹配的模型和适配权重、验证输入、已分配卡组 | 本机基线至候选的精度、命中与性能差异 |
+| 历史 142053 复现 | 匹配的 K5 基础环境、镜像或等价运行栈、供应的权重及原始请求 | 可与历史 142053 使用同一合同复测 |
 
-Gate、QKV 和 Laser 按运行时张量、stride、组大小或窗口索引分派。F70 的几何限制仅用于 Shallow v9 临时适配。W8A8 投影直出及两路 gate 的 bias 预转换仍是可行性探针。当前投影调用返回 token-major 张量，其调用处没有目标布局或输出 stride 参数。
+## 1. 只有仓库源码时
 
-## 1. 环境和基线
+在仓库中的任意目录执行。复用已安装 PyTorch 的解释器，先核对 `python` 对应的环境。
 
-1. 按 [142053 复现指南](https://github.com/xdlsy/vllm-omni/blob/f9fd652c7a489a78faef8cedf1fe3a0be4123391/tools/ascend/vdn/k5-sp8-framework/README.md#复现-142053) 准备基础 lab、已烘焙权重和镜像。分别创建基线与候选覆盖层，候选依次叠加基础 lab 的 source、142053 快照和本目录的运行时增量文件。从 142053 继承启动用的 hook。记录加载的源码、库及 SHA-256。运行时的 TILEQ provider 校验应通过。
-2. 记录驱动、CANN、Torch、torch_npu、Ascend Triton、MindIE-SD 和 FLA-NPU 版本，核对设备实际 SoC 及 cube/vector 核数。精度和性能测试启动前，参与的卡 AICore 为 0，空闲显存覆盖同输入实测峰值与余量。记录运行前、中、后的资源采样、外部进程变化与共享库指纹。
-3. 主用例是 window-scene-ref2va-10s-1344x768-20261208.zip。沿用原提示词、参考媒体、BF16、W8A8、SP8、Ring 1、TP 1、Laser provider、eager、8 步、seed 0。校验 HTTP 200、1344×768、24 fps、243 帧和双声道 AAC。另选已验收且 token 数或窗口比例不同的例子验证通用性。
-4. 保留控制 JSON 的 laser_variant 为 FULL。A 组 framework_options 为 ["K5_LASER_JOINT_BANK"]。B 组每次在 A 上追加下节一行的开关。预热与正式请求使用独立 attempt。
+```bash
+repo="$(git rev-parse --show-toplevel)"
+candidate_rel="tools/ascend/vdn/k5-sp8-framework/K5-laser-shallow-142053"
+candidate="$repo/$candidate_rel"
+python -c 'import sys, torch, pytest; print(sys.executable, torch.__version__, pytest.__version__)'
+python -m pytest -q "$candidate/test_smallops.py" "$candidate/test_laser_preprocess.py" \
+  "$candidate/test_shallow_dispatch.py" "$candidate/test_shallow_tiling.py"
+```
 
-## 2. 算子测试、派发与回退
+曾在支持 Gloo 的环境得到 `27 passed`；没有 Gloo 的 PyTorch 构建会跳过对应收发测试。CPU 环境中的 Torch 显示 `+cpu` 可以运行这组测试。真实 NPU 是否可用由 torch_npu 的加载、设备枚举及实际算子调用验证。
 
-先在目标镜像单卡执行搬运算子测试。设置 candidate 为本目录绝对路径。测试会在 CPU 对照之外编译并执行真实 Ascend Triton kernel。
+### 检查提交指纹和工作树行尾
 
-    K5_TEST_NPU=1 python -m pytest -q "$candidate/test_smallops.py" -k 'gate_pack or qkv_pack or indexed_window'
+在同一 shell 执行下列检查。它从当前提交获取逐字节的 Git blob，对清单中的 23 份文件分别选择候选目录或同仓库的 142053 快照。输出区分提交指纹错误、工作树仅行尾差异和实际内容差异。只用 Git checkout 即可运行。
 
-| B 组追加开关 | profiler / 日志核对 | 冻结输入和回退 |
+```bash
+python - "$repo" "$candidate_rel" <<'PY'
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+
+root = Path(sys.argv[1])
+candidate = PurePosixPath(sys.argv[2])
+baseline = candidate.with_name("K5-framework-laser-joint-bank-142053")
+
+def blob(path):
+    return subprocess.check_output(["git", "-C", str(root), "show", f"HEAD:{path}"])
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def line_endings(data):
+    return data.replace(b"\r\n", b"\n").removesuffix(b"\r")
+
+manifest_name = "runtime-source-sha256.json"
+manifest = json.loads(blob(candidate / manifest_name))
+assert sha(blob(baseline / manifest_name)) == manifest["baseline_runtime_manifest_sha256"]
+inherited = set(manifest["inherited_from_baseline"])
+errors = []
+for name, expected in manifest["files_sha256"].items():
+    path = (baseline if name in inherited else candidate) / name
+    committed = blob(path)
+    if sha(committed) != expected:
+        errors.append(f"committed digest mismatch: {path}")
+        continue
+    worktree = (root / path).read_bytes()
+    if worktree != committed:
+        if line_endings(worktree) == line_endings(committed):
+            print(f"line-ending-only checkout difference: {path}")
+        else:
+            errors.append(f"working tree content differs: {path}")
+for error in errors:
+    print(error)
+if errors:
+    raise SystemExit(1)
+print(f"verified {len(manifest['files_sha256'])} committed runtime blobs")
+PY
+```
+
+用 `git diff --ignore-cr-at-eol -- "$candidate_rel"` 检查文本差异。若运行时使用的 TILEQ provider 存在行尾字节变化，在自己的实验目录使用 Git 提交中的原始字节再运行，SHA-256 校验对原始字节生效。已有本地修改先保留，避免把行尾排查变成工作树清理。
+
+## 2. 本机单卡算子验证
+
+使用调度器分配的单卡，只暴露本次获准设备。确认启动前该卡 AICore 为 0，显存满足算子测试。记录实际设备名、驱动、CANN、torch_npu、Ascend Triton、MindIE-SD 版本和测试日志。Pod 内可直接使用本机解释器和已安装的依赖。
+
+```bash
+K5_TEST_NPU=1 python -m pytest -q "$candidate/test_smallops.py" \
+  -k 'gate_pack or qkv_pack or indexed_window'
+```
+
+这会运行 CPU 和 NPU 参数。用 `-v` 可核对 NPU 参数确实执行。它验证 Gate/QKV 打包、Laser 索引窗口融合和输入回退，覆盖真实 Ascend Triton 编译、不同形状与 stride、重复索引和零填充。记录每类为通过、编译失败、结果不符或能力缺失。单卡输入由测试自行构造，结果覆盖本机运行栈下的算子行为。
+
+MindIE-SD 另做注册和真实算子 payload 检查。执行后保留实际 schema；如果 Python 包存在但注册或调用失败，记录失败阶段及原始错误。
+
+```bash
+PYTHONPATH="$candidate/source/vllm_omni/diffusion/attention/backends:${PYTHONPATH:+:$PYTHONPATH}" python - <<'PY'
+import torch
+import torch_npu
+from mindiesd.layers import _custom_ops
+from vdnh3_laser_mindiesd_preprocess import _has_native_kernel, _probe_payload
+
+print(torch._C._dispatch_find_schema_or_throw("mindiesd::la_preprocess", "").schema())
+assert _has_native_kernel(), "schema or PrivateUse1 kernel differs from the candidate requirement"
+device = torch.device("npu", torch.npu.current_device())
+print(torch.npu.get_device_name(device))
+assert _probe_payload(_custom_ops.laser_attention_preprocess, device, 256), "device payload differs"
+print("MindIE-SD Laser preprocess payload passed")
+PY
+```
+
+若目标是 Shallow v9，先确认本机 provider 及原生分派支持。F70 的 CANN、SoC、ABI 和 tiling 条件见 [README.md](README.md#shallow-v9-的构建来源)。910B4-1 或 CANN 9.0.1 环境仍可按本节验证 Gate、QKV、索引窗口和本机已注册的 MindIE-SD 预处理。F70 需要为目标环境单独构建和验证；缺少源码或配套表时，记录该项未验证。
+
+## 3. 接入本机 H3
+
+先让本机 H3/VDN 服务用自己的源码、配置和匹配权重成功运行一次，建立本机 A 组。记录源提交、实际导入文件、驱动与库指纹、精度模式、并行配置、模型和适配器身份。Pod 使用现有入口及其模型挂载，模型位置、端口、结果目录和卡组由本机配置确定。缺少可运行的 H3 或匹配权重时，服务级测试等待对应资产，保留前两节可完成的结果。
+
+本目录的服务层改动来自 K5 谱系。不同 H3 fork 使用该 fork 的调用入口，在独立分支上逐项移植，保留其已有调度和 fallback。下面列的是移植时要核对的接口，源文件位于本目录的 `source/vllm_omni/diffusion/` 下。
+
+| 候选 | 接入位置 | 所需证据 |
 | --- | --- | --- |
-| K5_FUSED_GATE_PACK | _gate_exchange_pack，QKV AlltoAllV 先于辅助 AlltoAllV。确认原 gate ConcatD 和打包 Transpose 消失。 | 比较两字段和三字段的收发及 Eagle 后输出。混合 dtype 和不支持的布局应回退。 |
-| K5_TILED_QKV_PACK | _qkv_exchange_pack，核对原打包 Transpose 及 pack 到首次 AlltoAllV 的间隔。 | 同一 W8A8 投影输出逐位比对 peer 切片、接收和 Eagle Q/K/V。非连续投影输出应回退。 |
-| K5_SHARED_ROPE_PLANES | 每步只在 Block 循环前物化一次 cos/sin。 | 冻结不同位置表，逐位验证 cos、sin 和 Eagle Q/K/V。 |
-| K5_MINDIESD_LASER_PREPROCESS | mindiesd::la_preprocess 与 LaserAttentionPreprocess。预热完成后核对首个 dense Q 和共享 K/V 的命中。 | 比较 BF16 Q/K、FP16 V、对齐及零行。用缺少合适 dense、缺零行或不兼容算子验证回退。 |
-| K5_LASER_FUSED_WINDOW_PREP | _laser_indexed_window_prepare 后紧跟相应的 LaserAttention，原窗口的独立 GatherV3 和 _prepare_query 消失。 | 需命中联合 K/V bank。比较短 Q/长 KV、长 Q/短 KV、非连续 Q、重复乱序索引、padding、pre_tokens 和 score_scale。非有限输出重试及 V scale 重算应走原准备路径。 |
-| K5_VDN_SHALLOW | fla_npu_stable::npu_vdn_pipeline_from_features 和设备符号 _Z10VdnShallowIu6__bf16Li9EEv9Addresses。 | 先试原生支持契约。未命中时记录实际形状、版本及分派限制。 |
-| K5_VDN_SHALLOW、K5_VDN_SHALLOW_TEMP_SPEC | 配套 host/device 库、ABI 和 tiling 通过后核对同一 v9 设备符号。 | 分别测试匹配和不匹配规格。冻结 frame_mean、alpha 输入、视频 QKV、beta、窗口 bounds 和长文本 K/V 与 beta，核对 seed 和视频 readout。 |
+| Gate/QKV 打包 | `models/minimax_h3/vdn_exchange_pack.py`，在目标 SP 代码的 `start_gate_exchange` / `start_qkv_exchange` 对应处接入 | peer-major 发送缓冲逐位一致，接收布局、peer split、QKV 与辅助 AlltoAllV 顺序一致。 |
+| 共享 RoPE | `layers/fused_qk_norm_rope.py` 的 `split_npu_rope_table`，在 Block 循环外生成并传给 Eagle | 同一位置表的 cos/sin、Eagle Q/K/V 逐位一致，一次物化供本次 forward 使用。 |
+| MindIE-SD Laser | `attention/backends/vdnh3_laser_mindiesd_preprocess.py`，结合目标 Laser provider 接入 `dense_seed` / `prepare_dense` | 首个 dense Q、层内共享 K/V、BF16/FP16、对齐与零行一致，有限值检查与重试语义一致。 |
+| Laser 索引窗口 | `attention/backends/vdnh3_laser_window_prepare.py`，在目标 provider 的 padded gather 和 Q 准备位置接入 | 仅兼容的联合 bank 和首轮索引窗口命中，输出的 Q/K/V、索引顺序、padding、pre_tokens、score_scale 和重试一致。 |
+| Shallow v9 | `models/minimax_h3/vdn_shallow_dispatch.py`，按目标 `vdn_forward_from_features` 签名接入 | 冻结 frame_mean、alpha 输入、视频 QKV、beta、窗口边界和长文本状态；核对设备 v9 符号、实际 seed 和 readout。 |
 
-MindIE-SD 可以在服务预热前直接核对注册与位模式搬运。使用实际待验镜像和所选 NPU。
+Git 的 142053 基线目录包含 `same_service_control.py`、`k5_formal_install.py` 和 `source/rsi_observe.py`。完整的 K5 服务还有 lab 依赖，例如 `vdn_sp.py` 和 TILEQ provider 用到的 `frame_reduce_arrivals` 与 Laser guard，以及 TILEQ 的 Q tile 和 restore tile。不同谱系先核对目标 fork 的对应入口和调用契约，再逐项移植候选函数。若沿用 K5 带 SHA-256 的 provider 加载器，保持匹配的字节指纹。首次运行分别试 MindIE-SD 和索引融合，因为 MindIE-SD 命中后产生独立 K/V bank，索引融合首版需要联合 bank。
 
-    PYTHONPATH="$candidate/source/vllm_omni/diffusion/attention/backends:$PYTHONPATH" python - <<'PY'
-    import torch
-    import torch_npu
-    from mindiesd.layers import _custom_ops
-    from vdnh3_laser_mindiesd_preprocess import _probe_payload
+用可用的本机输入和权重建立 A/B。记录提示词、seed、参考图/视频顺序及摘要、帧率、实际帧数和采样参数。没有历史 manifest 时，直接从本机包核实媒体及提示词来源并记录摘要。同样的媒体尺寸和目标时长只能说明规格相近。若本机有 BF16 VDN 服务但缺少历史 W8A8 权重，可验证兼容的候选，结果以本机 BF16 配置归档。
 
-    print(torch._C._dispatch_find_schema_or_throw("mindiesd::la_preprocess", "").schema())
-    device = torch.device("npu", torch.npu.current_device())
-    assert _probe_payload(_custom_ops.laser_attention_preprocess, device, 256)
-    PY
+## 4. 本机精度与第 4 步 profiling
 
-先分别验证 MindIE-SD 与索引融合。当前 MindIE-SD 命中后生成独立 K/V bank，索引融合首版只消费联合 bank。组合运行时以 trace 核对实际分支。
+1. 在本机同一服务配置上先做 A/A，再单开一项候选做 A/B。能在 DiT 入口采样时，按 `attempt/step/rank` 捕获 A 组输入和视频、音频预测；B 组重放这些相同输入。每份记录包含输入摘要、shape、dtype、finite、输出摘要、逐位一致性、max_abs 和 RMS。搬运、RoPE 与 Laser 准备优先做逐位对照。第 4 步八卡同时采到视频和音频时，应得到 16 份输出比较。Shallow 使用实际精度合同判定，保留逐 rank 误差。没有现成的冻结 hook 时，可在本机 DiT 上实现这一入口，或先报告算子级对照与固定请求 smoke 结果。
+2. 确认算子命中再测性能。Gate 看 `_gate_exchange_pack` 是否替代 ConcatD 和打包 Transpose。QKV 看 `_qkv_exchange_pack` 到 AlltoAllV 的间隔。索引窗口看 `_laser_indexed_window_prepare` 后是否直接进入对应 Laser。Shallow 核对实际 `_Z10VdnShallowIu6__bf16Li9EEv9Addresses`。回退和运行错误独立计数。
+3. 开始前确认本次获准的卡组在启动前 AICore 均为 0，且各卡可用显存覆盖实测峰值及余量。依本机调度器等待分配。配对实验用相同代码底座、设备、库、权重、请求和预热，跑 ABBA 与 BAAB。记录前、中、后的资源及共享库指纹。先测不采 profiling 的整请求与同一请求的所有 rank 第 4 步最大值，再采代表性设备轨迹。
+4. 在实际去噪循环用零基 `step_index == 3` 启停 profiler。采 CPU + NPU Level1 和设备利用率时验证本机 profiler API，按请求和 rank 独立输出。若 harness 每次只采一个 rank，分次采样要记录对应请求。离线解析实际 `*_ascend_pt`，验证 SQLite / trace_view 后导入 Insight。分析 pack、AlltoAllV、Eagle、Laser、线性 readout 和 wait 的生产者、消费者与重叠，作为空泡归因。
 
-F70 按 [候选 README 的构建步骤](README.md#shallow-临时-provider) 使用完整 K4 构建环境与 CANN 9.3.0。当前表和入口校验针对 Ascend910B3 的 20 cube 核配置。若 npu-smi 显示 910B4-1 或其他 SoC，先核对 torch_npu 实际 SoC 和核数。表、构建目标或 ABI 不匹配时，记录回退并保留设备证据。若需要支持新 SoC，先生成并校准对应表，再测试实际分派。
+## 5. 历史 142053 需要配套资产
 
-## 3. 八卡冻结精度
-
-1. 先用同一部署与同一 control 做 A/A 冻结自检。使用 lab 已有的 frozen precision hook。基线设 K5_FROZEN_ACTION=record，候选设 replay。K5_FROZEN_DIRECTORY 指向本轮基线生成的同一目录，K5_FROZEN_ORIGINAL_INSTALL 分别指向 A、B 的真实 install hook。默认验证第 4 步（代码下标 3），首轮合格后设 K5_FROZEN_ALL_STEPS=1 覆盖 8 步。冻结回放关闭 profiling。
-2. 核对每个 rank 的输入摘要与基线预测摘要，验证 shape、dtype、finite、视频与音频。搬运、RoPE 和 Laser 准备要求冻结中间张量逐位一致。lab 的 verify_frozen_framework_outputs.py 在第 4 步应返回 exact_outputs=16、max_abs=0。Shallow 另留逐 rank 的 max_abs、RMS 和正式音视频精度判定。若结果有差异，保存首个不一致位置和输入，按已验收的精度合同裁定。
-3. 记录算子实际命中、回退及原因。每项精度和算子命中都通过后再进入性能验收。
-
-## 4. 第 4 步 profiling 与性能
-
-- 保持同镜像、权重、库、卡组、请求和预热，跑同窗 ABBA 和 BAAB。先用不采 profiling 的配对请求比较整请求和第 4 步八卡最大值，再采对应 Block 的设备轨迹。
-- profiler 只采去噪第 4 步，即代码下标 3。当前 harness 的 profile_rank 每次选择一张卡。先用 rank 6 对照 142053，再按相同设置和独立 attempt 分别采 rank 0–7，并标注采样请求。对每个 *_ascend_pt 运行 torch_npu.profiler.profiler.analyse，检查 ASCEND_PROFILER_OUTPUT 下的 SQLite 与 trace_view.json。八卡单步耗时取同一请求的最长 rank，逐 rank 补采的轨迹用于算子归因。
-- 每层记录打包、首次 AlltoAllV、辅助 AlltoAllV、Eagle、窗口准备、Laser 和线性 readout。空泡按 stream 记录 wait 的生产者、消费者、持续时间及通信与计算重叠。另报告显存峰值、候选核命中与回退次数，据此排下一轮空泡优化。
-- W8A8 投影直出先检查目标镜像的 npu_quant_matmul 注册和布局参数。若能产生目标布局，再对比冻结输入的逐位结果及投影加通信总时长。两路 gate 的 bias 探针用相同投影输入和权重比较现行 bias 与 FP32 bias，输出逐位匹配后再核对设备图里的 Cast 是否消失。
+精确复现使用 [142053 固定版本指南](https://github.com/xdlsy/vllm-omni/blob/f9fd652c7a489a78faef8cedf1fe3a0be4123391/tools/ascend/vdn/k5-sp8-framework/README.md#复现-142053) 的合同。Git 提供 142053 运行时源码增量和本候选。还需持有可校验的 K5 基础 lab、匹配运行栈、模型与 VDN 适配权重及已烘焙的 W8A8 权重、原始提示词和参考媒体。F70 构建还需匹配的 provider 源码与 tiling 工具。用资产提供方给出的版本清单和摘要验证这些依赖。取得历史资产前，本机按第 1–4 节已具备的条件进展，结果记为目标环境验证，历史 142053 留作独立复现项。
