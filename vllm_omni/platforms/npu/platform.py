@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
 from contextlib import nullcontext
 from functools import cache
 from typing import Any
@@ -141,6 +142,12 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     @classmethod
     def set_device(cls, device: torch.device) -> None:
         super().set_device(device)
+        if os.getenv("K5_ENABLE") == "1" and os.getenv("VDN_STRICT_FP32") == "1":
+            torch.npu.matmul.allow_hf32 = False
+            torch.npu.conv.allow_hf32 = False
+            if torch.npu.matmul.allow_hf32 or torch.npu.conv.allow_hf32:
+                raise RuntimeError("Unable to activate strict FP32 for the K5 worker")
+            logger.info("K5 strict FP32 enabled on device %s", device)
 
         # The model's dependencies resolve current_omni_platform, so importing
         # it in __init__ would re-enter platform initialization. Install the

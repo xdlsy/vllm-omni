@@ -30,6 +30,8 @@ Easy, fast, and cheap omni-modality model serving for everyone
 
 ---
 
+[MiniMax-H3 Ref2VA 142053 on Ascend](docs/ascend/vdn-142053/README.md) covers the runtime source, experiment assets, eight-device baseline, and candidate validation on this branch.
+
 ## About
 
 [vLLM](https://github.com/vllm-project/vllm) was originally designed to support large language models for text-based autoregressive generation tasks. vLLM-Omni is a framework that extends its support for omni-modality model inference and serving:

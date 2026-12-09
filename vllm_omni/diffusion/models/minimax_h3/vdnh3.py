@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import regex as re
+import os
+
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -302,10 +304,18 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if any(
+        if os.getenv("K5_ENABLE") != "1" and any(
             int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
         ):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
+        ulysses = int(getattr(parallel, "ulysses_degree", 1) or 1)
+        if int(getattr(parallel, "ring_degree", 1) or 1) != 1 or int(getattr(parallel, "allgather_degree", 1) or 1) != 1:
+            raise ValueError("VDN-H3 SP supports pure Ulysses")
+        if ulysses != 1 and not (
+            ulysses == 8 and int(getattr(parallel, "tensor_parallel_size", 1) or 1) == 1
+            and current_omni_platform.is_npu()
+        ):
+            raise ValueError("VDN-H3 sequence parallelism requires Ascend SP8 and TP1")
         offload = resolve_offload(od_config)
         if offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE):
             # Its host-weight plan installs the DiT without load_weights(), where the fusion lives.
@@ -517,6 +527,7 @@ class VDNLinearBranch(nn.Module):
 
     def __init__(self, hidden: int, heads: int, head_dim: int, config: VDNConfig, *, prefix: str) -> None:
         super().__init__()
+        self._k5_enabled = os.getenv("K5_ENABLE") == "1"
         self._npu_frontend = None
         if current_omni_platform.is_npu():
             if config.bridge != "alpha" or head_dim != 128:
@@ -567,7 +578,8 @@ class VDNLinearBranch(nn.Module):
         return state.to(k.dtype)
 
     def forward(
-        self, x: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: VDNLayout
+        self, x: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: VDNLayout,
+        *, redistributed=None,
     ) -> tuple[slice, torch.Tensor] | None:
         """Readout of the video rows the branch covers: ``(rows, [rows, heads*d])``.
 
@@ -587,16 +599,31 @@ class VDNLinearBranch(nn.Module):
         grid = (frames, window.frame_height, window.frame_width)
         heads, head_dim = q.shape[1], q.shape[2]
 
-        beta = torch.sigmoid(self.beta_proj(x)[0])
+        beta = torch.sigmoid(self.beta_proj(x)[0]) if redistributed is None else redistributed.beta
+        head_start = redistributed.head_start if redistributed is not None else 0
+        head_slice = slice(head_start, head_start + heads)
+        channel_slice = slice(head_start * head_dim, (head_start + heads) * head_dim)
         text = None
         if self.config.enable_text_state and window.text_len:
-            text = (k[: window.text_len], v[: window.text_len], beta[: window.text_len])
+            text_k = k[: window.text_len]
+            text_v = v[: window.text_len]
+            text_beta = beta[: window.text_len]
+            if redistributed is not None:
+                text_k = text_k.contiguous()
+                text_v = text_v.contiguous()
+                text_beta = text_beta.contiguous()
+            text = (text_k, text_v, text_beta)
 
         def by_frame(tokens: torch.Tensor) -> torch.Tensor:  # [F*S, h, d] -> [F, h, S, d]
             return tokens.view(frames, per_frame, heads, -1).transpose(1, 2).contiguous()
 
         video_beta = beta[rows].view(frames, per_frame, heads).transpose(1, 2)
-        frame_mean = x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
+        if redistributed is None:
+            frame_mean = x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
+        else:
+            if self._npu_frontend is None:
+                raise RuntimeError("VDN SP8 needs the Ascend frontend")
+            frame_mean = redistributed.frame_mean
         if self._npu_frontend is not None:
             # The Ascend frontend takes raw projections in token-major storage, with
             # [frame, head, token, channel] views, and inclusive post-anchor bounds.
@@ -606,8 +633,8 @@ class VDNLinearBranch(nn.Module):
             short_conv = (
                 {
                     proj: (
-                        getattr(self.short_conv, f"{proj}_sp").weight,
-                        getattr(self.short_conv, f"{proj}_tm").weight.squeeze(1),
+                        getattr(self.short_conv, f"{proj}_sp").weight[channel_slice],
+                        getattr(self.short_conv, f"{proj}_tm").weight[channel_slice].squeeze(1),
                     )
                     for proj in self.short_conv.targets
                 }
@@ -616,23 +643,59 @@ class VDNLinearBranch(nn.Module):
             )
             clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
             text_k, text_v, text_beta = text if text is not None else (None, None, None)
-            readout = self._npu_frontend(
-                raw_frames(q),
-                raw_frames(k),
-                raw_frames(v),
-                video_beta.contiguous(),
+            from vllm_omni.diffusion.models.minimax_h3.k5_runtime.rsi_observe import select_vdn_compact, full_vdn_requested, record_full_vdn
+
+            native_shape = (
+                q.device.type == 'npu' and q.dtype == torch.bfloat16
+                and k.dtype == v.dtype == q.dtype
+                and (frames, heads, per_frame, head_dim) == (35, 7, 1008, 128)
+                and short_conv is not None and set(short_conv) == {'k', 'v'}
+                and all(s.shape == (896, 1, 5, 5) and t.shape == (896, 5) for s, t in short_conv.values())
+            )
+            compact = select_vdn_compact(self._npu_frontend, native_shape) if redistributed is None else native_shape
+            frontend = self._npu_frontend
+            full = full_vdn_requested() or redistributed is not None
+            require_native = full and compact
+            if compact and not full:
+                from .vdn_compact_frontend import vdn_forward_from_features
+
+                frontend = vdn_forward_from_features
+            frontend_inputs = (
+                raw_frames(q), raw_frames(k), raw_frames(v), video_beta.contiguous(),
                 torch.tensor(clipped, dtype=torch.int64, device="cpu"),
+            )
+            frontend_options = dict(
                 frame_mean=frame_mean,
                 down_weight=self.alpha.down.weight,
-                up_weight=self.alpha.up.weight,
-                dt_bias=self.alpha.dt_bias,
-                a_log=self.alpha.A_log,
+                up_weight=self.alpha.up.weight[channel_slice],
+                dt_bias=self.alpha.dt_bias[channel_slice],
+                a_log=self.alpha.A_log[head_slice],
                 text_k=text_k,
                 text_v=text_v,
                 text_beta=text_beta,
                 short_conv=short_conv,
                 frame_size=grid[1:],
             )
+            from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled
+
+            if compact:
+                frontend_options["frame_tile"] = 64
+            readout = None
+            if getattr(self, "_k5_enabled", False) and enabled("K5_VDN_SHALLOW"):
+                from .vdn_shallow_dispatch import try_shallow
+
+                readout = try_shallow(
+                    self._npu_frontend, frontend_inputs, frontend_options,
+                    allow_temp=enabled("K5_VDN_SHALLOW_TEMP_SPEC"),
+                )
+            used_shallow = readout is not None
+            if readout is None:
+                readout = frontend(
+                    *frontend_inputs, **frontend_options,
+                    **({"require_native": True} if require_native else {}),
+                )
+            if full or used_shallow:
+                record_full_vdn()
         else:
             state = self._state(
                 by_frame(self._features("k", k[rows], grid)),
@@ -643,9 +706,17 @@ class VDNLinearBranch(nn.Module):
                 bounds,
             )
             readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)
+        output_gate = self.output_gate(x[rows]) if redistributed is None else redistributed.output_gate
+        if getattr(self, "_k5_enabled", False):
+            from . import vdn_readout_fused as rsi_readout
+
+            if rsi_readout._ENABLED or redistributed is not None:
+                fused = rsi_readout.fused_readout(readout, output_gate, self.norm.weight, q.dtype)
+                if fused is not None:
+                    return rows, fused
         readout = readout.float()
         readout = readout * torch.rsqrt(readout.pow(2).mean(-1, keepdim=True) + 1e-6) * self.norm.weight.float()
-        gate = self.output_gate(x[rows]).float().view(frames, per_frame, heads, head_dim)
+        gate = output_gate.float().reshape(frames, per_frame, heads, head_dim)
         out = (readout.transpose(1, 2) * gate).to(q.dtype)
         return rows, out.reshape(frames * per_frame, heads * head_dim)
 

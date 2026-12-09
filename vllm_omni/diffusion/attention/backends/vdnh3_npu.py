@@ -3,7 +3,10 @@
 """Ascend providers for the VDN window softmax branch."""
 
 import logging
+import os
 import math
+
+from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
 
 import torch
 import torch.nn.functional as F
@@ -38,6 +41,8 @@ def _laser_window(query, key, value, window, scale, input_scale):
 
         if is_a5_device():
             raise ValueError("VDN Laser is unavailable on Ascend A5. Select the flash_attn provider.")
+    if os.getenv("K5_ENABLE") == "1":
+        rsi_observe.capture_laser_inputs(query, key, value, window, scale, input_scale)
     laser_attention = _mindie_ops().laser_attention
 
     # Reuse the forward-local BNSD K/V bank across query groups. Keep FP16
@@ -194,3 +199,27 @@ def vdn_window_attention_npu(
     if provider == "eagle_bsa":
         return _eagle_window(query, key, value, window, softmax_scale, sparsity)
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")
+
+
+
+_BASELINE_LASER_WINDOW = _laser_window
+_LASER_REQUEST_PROVIDERS = {"BASE": _BASELINE_LASER_WINDOW}
+_LASER_VARIANT_SHA256 = {'TILEQ': '903a113ea8685b5a57e267cf17c8573889b62e454023621c77a00ccf52589a52', 'TILE': 'f0c85ad26d284101897f15a93d3cc2a2d16e7d694c7a542f8f8c6487d67ff1b9', 'BOTH': 'd93da16ca3073e17c5edb2fb5f408cbf4cdba96d6d84d6b6e5e9dcf8460b8756', 'P0': 'bf1e071ed2f334097b20ea5ca2b230a48aba4f938d8fa098bcd5e63cd0eadc40', 'P02': '14144361d25cd077a6fb213131dbf97dff7becf7b60b9ff7175ef1c49105d516'}
+
+
+def select_laser_for_request(variant):
+    import hashlib
+    import importlib.util
+    from pathlib import Path
+
+    global _laser_window
+    if variant not in _LASER_REQUEST_PROVIDERS:
+        expected = _LASER_VARIANT_SHA256[variant]
+        name = f"_rsi_{variant.lower()}"
+        path = Path(__file__).with_name(f"vdnh3_npu{name}.py")
+        assert hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == expected
+        spec = importlib.util.spec_from_file_location(f"{__package__}.{name}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _LASER_REQUEST_PROVIDERS[variant] = module._laser_window
+    _laser_window = _LASER_REQUEST_PROVIDERS[variant]

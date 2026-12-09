@@ -18,7 +18,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-SOURCE = Path(__file__).parent / "source"
+SOURCE = Path(__file__).resolve().parents[5] / "vllm_omni" / "diffusion"
 
 
 class Pointer:
@@ -231,9 +231,11 @@ def test_laser_group_wiring_and_retry(monkeypatch, fuse):
         windowed_attention=noop,
     )
     module("vllm_omni.diffusion.attention.ops.rainfusion_hybrid", _pool=noop)
-    module("rsi_observe", capture_laser_inputs=noop, record_q_tile=noop, record_tile=noop)
-    module("frame_reduce_arrivals", mark=noop)
-    module("same_service_control", enabled=settings.__contains__)
+    runtime = "vllm_omni.diffusion.models.minimax_h3.k5_runtime"
+    module(runtime, rsi_observe=SimpleNamespace(capture_laser_inputs=noop))
+    module(runtime + ".rsi_observe", capture_laser_inputs=noop, record_q_tile=noop, record_tile=noop)
+    module(runtime + ".frame_reduce_arrivals", mark=noop)
+    module(runtime + ".same_service_control", enabled=settings.__contains__)
     module(name + ".vdnh3_npu_rsi_q_tile_kernel", prepare_query=noop)
     module(name + ".vdnh3_npu_rsi_tile_kernel", restore_window=noop)
     module(name + ".vdnh3_laser_prepare_banks", prepare_joint_banks=lambda *a, **kw: bank, split_banks=split)

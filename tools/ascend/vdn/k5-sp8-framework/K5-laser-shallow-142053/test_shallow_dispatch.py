@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(next((Path(__file__).parent / "source").rglob("vdnh3.py")).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "vllm_omni/diffusion/models/minimax_h3"))
 from vdn_shallow_dispatch import try_shallow
 
 

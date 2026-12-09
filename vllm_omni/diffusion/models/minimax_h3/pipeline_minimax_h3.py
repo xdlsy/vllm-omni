@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
+from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -756,6 +758,7 @@ class MiniMaxH3Pipeline(
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
+    _k5_enabled = False
     _transformer_cls: ClassVar[type[MiniMaxH3DiTModel] | None] = None
     load_vae_decoder: bool = True
     supports_request_cancellation: ClassVar[bool] = True
@@ -1386,8 +1389,9 @@ class MiniMaxH3Pipeline(
                     allow_patterns_overrides=["nvfp4_weights.safetensors"],
                 ),
             )
+        self._k5_enabled = os.getenv("K5_ENABLE") == "1"
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed else nullcontext():
+        with torch.device("meta") if self._k5_enabled or file_backed else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=transformer_quant_config,
@@ -1430,7 +1434,15 @@ class MiniMaxH3Pipeline(
                 self._vdn.root,
             )
             # The hybrid modules must exist before the branch tensors stream in.
-            self.transformer.enable_vdn(self._vdn.config)
+            with torch.device("meta") if self._k5_enabled else nullcontext():
+                self.transformer.enable_vdn(self._vdn.config)
+            if self._k5_enabled:
+                from vllm_omni.diffusion.models.minimax_h3.k5_runtime.k5_formal_install import install
+                with torch.device("cpu"):
+                    self._k5_profile_names, self._k5_profile_offloader = install(self.transformer, self._vdn, self.device, model_path / transformer_component)
+                self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
+        elif self._k5_enabled:
+            raise ValueError("K5_ENABLE requires a compatible VDN adapter")
         if self._vdn is None and not modular:
             self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
         if self._regenerate is not None:
@@ -1717,6 +1729,7 @@ class MiniMaxH3Pipeline(
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
         loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
+        loaded_with_prefix.update(f"transformer.{name}" for name in getattr(self, "_k5_profile_names", ()))
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
         for prefix, grouped_weights in groupby(weights, key=source_prefix):
@@ -1756,7 +1769,7 @@ class MiniMaxH3Pipeline(
             if component is None:
                 continue
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
-        if self._vdn is not None:
+        if self._vdn is not None and not self._k5_enabled:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
         if self._fasth3 is not None:
             # load_weights only warns on a parameter the model does not have, so
@@ -2368,6 +2381,17 @@ class MiniMaxH3Pipeline(
 
     @contextmanager
     def _resident_dit_layers_on_device(self, *, enabled: bool = True):
+        offloader = getattr(self, "_k5_profile_offloader", None)
+        if offloader is not None and enabled:
+            try:
+                offloader.activate()
+                yield
+            except BaseException:
+                offloader.deactivate()
+                raise
+            else:
+                offloader.park_device()
+            return
         offloader = getattr(self, "_file_backed_dit", None)
         if offloader is not None and enabled:
             try:
@@ -2859,6 +2883,8 @@ class MiniMaxH3Pipeline(
                 None if request_context is None else request_context.pop("precomputed_visual_condition_noise", None)
             ),
         )
+        if self._k5_enabled:
+            inputs = rsi_observe.prepare_dit_inputs(inputs)
         branch = inputs["branch"]
         transformer = self._transformer_for_task(task)
         # Each pass (including each output and hi-res refine) owns its cache.
@@ -2869,8 +2895,15 @@ class MiniMaxH3Pipeline(
         cache_runtime = getattr(self, "_cache_dit_runtime", None)
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
+        denoise_steps = len(inputs["sigmas_video"]) - 1
+        step_profiler = None
+        if self._k5_enabled:
+            from vllm_omni.diffusion.models.minimax_h3.k5_runtime.cross_step_prefetch import bind_euler_pass
+            step_profiler = bind_euler_pass(
+                rsi_observe.step_context, total_steps=denoise_steps, sampler=inputs["sampler"]
+            )
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
-            with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
+            with self.progress_bar(total=denoise_steps) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
                     model=transformer,
@@ -2890,7 +2923,10 @@ class MiniMaxH3Pipeline(
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
                     update_progress=lambda step, video, audio: progress.update(),
+                    step_profiler=step_profiler,
                 )
+        if self._k5_enabled:
+            rsi_observe.finish(video_rows, audio_rows)
 
         # keep_steps: after the mid-loop switch the running rows live on the
         # image-only base layout, so unpack against the branch that was

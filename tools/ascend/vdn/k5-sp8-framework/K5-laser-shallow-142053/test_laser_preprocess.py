@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, str(next((Path(__file__).parent / "source").rglob("vdnh3_npu_rsi_tileq.py")).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "vllm_omni/diffusion/attention/backends"))
 from vdnh3_laser_mindiesd_preprocess import _copy_fp16, _probe_payload, dense_seed
 
 

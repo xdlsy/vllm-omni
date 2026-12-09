@@ -10,6 +10,8 @@ layout.
 from __future__ import annotations
 
 import math
+
+from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled as framework_enabled
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -1802,7 +1804,28 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb)
+            if getattr(self, "_k5_enabled", False):
+                from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
+                rsi_observe.prepare_adaln_cache(self.adaln_cache, t_emb, self)
+            else:
+                self.adaln_cache.prepare(t_emb)
+
+        if vdn_window is not None and hidden.shape[0] != seq_len:
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            # One table for all blocks. Each head owner needs the global row order.
+            global_rope = block_rope.new_empty((seq_len, block_rope.shape[1]))
+            torch.distributed.all_gather_into_tensor(
+                global_rope, block_rope.contiguous(), group=get_sp_group().ulysses_group
+            )
+            block_rope = global_rope
+
+        npu_rope_planes = None
+        if (vdn_window is not None and hidden.shape[0] != seq_len
+                and current_omni_platform.is_npu() and framework_enabled("K5_SHARED_ROPE_PLANES")):
+            from vllm_omni.diffusion.layers.fused_qk_norm_rope import split_npu_rope_table
+
+            npu_rope_planes = split_npu_rope_table(block_rope)
 
         last_block = len(self.blocks) - 1
         handover = {}
@@ -1823,6 +1846,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_kv_compact=compact_reference,
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
+                **({"npu_rope_planes": npu_rope_planes} if npu_rope_planes is not None else {}),
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
             )
