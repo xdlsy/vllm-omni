@@ -42,6 +42,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
+from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled as framework_enabled
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
 
@@ -1166,7 +1167,19 @@ class MiniMaxH3DiTModel(nn.Module):
     def _vdn_window(self, layout: VideoTokenLayout | None, *, text_len: int, num_requests: int) -> VDNLayout:
         if num_requests != 1 or layout is None or layout.used_len is None:
             raise ValueError("VDN-H3 attention needs one packed request with its video layout per forward")
-        target = next(span for span in reversed(layout.video_spans) if span.role == "target")
+        # Reference videos can appear in multiple spans separated by audio and
+        # images. They are global context; only the final target is windowed.
+        spans = layout.video_spans
+        if not spans or spans[-1].role != "target" or any(span.role != "reference" for span in spans[:-1]):
+            raise ValueError("VDN-H3 needs exactly one target video after its references")
+        previous_end = text_len
+        for span in spans:
+            if min(span.latent_grid) <= 0 or span.start < previous_end:
+                raise ValueError("VDN-H3 video spans must be positive, ordered and non-overlapping")
+            previous_end = span.start + span.length
+        if previous_end != layout.used_len:
+            raise ValueError("VDN-H3 target video must end at the last used row")
+        target = spans[-1]
         return self.vdn_config.window(
             used=layout.used_len, text_len=text_len, video_start=target.start, grid=target.latent_grid
         )
@@ -1871,7 +1884,34 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
+            if getattr(self, "_k5_enabled", False):
+                from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
+                rsi_observe.prepare_adaln_cache(
+                    self.adaln_cache, t_emb, self, digest=adaln_step.digest if adaln_step is not None else None
+                )
+            else:
+                self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
+
+        if vdn_window is not None and hidden.shape[0] != seq_len:
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            # One table for all blocks. Each head owner needs the global row order.
+            global_rope = block_rope.new_empty((seq_len, block_rope.shape[1]))
+            torch.distributed.all_gather_into_tensor(
+                global_rope, block_rope.contiguous(), group=get_sp_group().ulysses_group
+            )
+            block_rope = global_rope
+
+        npu_rope_planes = None
+        if (
+            vdn_window is not None
+            and hidden.shape[0] != seq_len
+            and current_omni_platform.is_npu()
+            and framework_enabled("K5_SHARED_ROPE_PLANES")
+        ):
+            from vllm_omni.diffusion.layers.fused_qk_norm_rope import split_npu_rope_table
+
+            npu_rope_planes = split_npu_rope_table(block_rope)
 
         last_block = len(self.blocks) - 1
         handover = {}
@@ -1892,6 +1932,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_kv_compact=compact_reference,
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
+                **({"npu_rope_planes": npu_rope_planes} if npu_rope_planes is not None else {}),
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
             )

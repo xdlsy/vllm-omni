@@ -1439,6 +1439,11 @@ def fused_qk_norm_rope(
     )
 
 
+def split_npu_rope_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Materialize the unchanged BF16 RoPE data in Eagle input order."""
+    return table.reshape(table.shape[0], 2, table.shape[1] // 2).transpose(0, 1).contiguous().unbind(0)
+
+
 def fused_qkv_split_norm_rope(
     qkv: torch.Tensor,
     q_weight: torch.Tensor,
@@ -1449,6 +1454,7 @@ def fused_qkv_split_norm_rope(
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    npu_rope_planes: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
@@ -1460,7 +1466,7 @@ def fused_qkv_split_norm_rope(
             pass
         else:
             rotary_dim = rope_table.shape[-1]
-            cos, sin = rope_table.reshape(qkv.shape[0], 2, rotary_dim // 2).transpose(0, 1).contiguous().unbind(0)
+            cos, sin = split_npu_rope_table(rope_table) if npu_rope_planes is None else npu_rope_planes
             q, k, v = eagle_split_norm_rope_concat(
                 packed,
                 q_weight,
