@@ -214,7 +214,8 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
 class VDNAttentionImpl(FlashAttentionImpl):
     _supported_kv_cache_dtypes = {
-        platform: dtypes for platform, dtypes in FlashAttentionImpl._supported_kv_cache_dtypes.items()
+        platform: dtypes
+        for platform, dtypes in FlashAttentionImpl._supported_kv_cache_dtypes.items()
         if platform != "npu"
     }
 
@@ -248,7 +249,11 @@ class VDNAttentionImpl(FlashAttentionImpl):
             role=role,
             **extra_impl_args,
         )
-        self._vdn_npu_provider = provider or "laser"
+        self._vdn_npu_provider = provider or "flash_attn"
+        if provider in ("laser", "eagle_bsa"):
+            from vllm_omni.diffusion.attention.backends.vdnh3_npu import prepare_vdn_npu_provider
+
+            prepare_vdn_npu_provider(provider)
         self._vdn_npu_sparsity = float(sparsity or 0.0)
         self._sdpa_fallback = SDPAImpl(
             num_heads=num_heads,
@@ -267,10 +272,10 @@ class VDNAttentionImpl(FlashAttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        extra = attn_metadata.extra if attn_metadata is not None else {}
-        window = extra.get("vdn_window")
-        if window is None:
+        window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
+        if attn_metadata is None or window is None:
             return super().forward_npu(query, key, value, attn_metadata)
+        extra = attn_metadata.extra
         if (
             self.causal
             or attn_metadata.attn_mask is not None

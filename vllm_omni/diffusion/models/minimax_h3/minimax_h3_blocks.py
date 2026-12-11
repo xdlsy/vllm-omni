@@ -642,9 +642,16 @@ class MiniMaxH3Attention(nn.Module):
                 raise ValueError("VDN SP8 requires one complete VDN window without reference KV shortcuts")
             group = get_sp_group().ulysses_group
             return run_attention(
-                self, x, rope_table, vdn_window, group, npu_rope_planes=npu_rope_planes,
-                cu_seqlens=cu_seqlens, max_seqlen=max_seqlen,
-                packed_total=packed_total, num_requests=num_requests,
+                self,
+                x,
+                rope_table,
+                vdn_window,
+                group,
+                npu_rope_planes=npu_rope_planes,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total,
+                num_requests=num_requests,
                 video_layout=video_layout,
             )
         if reference_kv_compact:

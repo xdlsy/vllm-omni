@@ -1126,13 +1126,21 @@ def _get_rope_index(
     spatial_merge_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if os.getenv("K5_ENABLE") != "1":
-        return _get_rope_index_on_tensor_device(input_ids, mm_token_type_ids, image_grid_thw,
-                                                video_grid_thw, attention_mask, spatial_merge_size)
+        return _get_rope_index_on_tensor_device(
+            input_ids, mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask, spatial_merge_size
+        )
     # This diagnostic keeps integer position construction on CPU to bypass the
     # device-6 AICPU IndexPut failure in request conditioning before DiT.
-    args = tuple(t.cpu() if t is not None else None for t in (
-        input_ids, mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask,
-    ))
+    args = tuple(
+        t.cpu() if t is not None else None
+        for t in (
+            input_ids,
+            mm_token_type_ids,
+            image_grid_thw,
+            video_grid_thw,
+            attention_mask,
+        )
+    )
     position_ids, deltas = _get_rope_index_on_tensor_device(*args, spatial_merge_size)
     return position_ids.to(input_ids.device), deltas.to(input_ids.device)
 

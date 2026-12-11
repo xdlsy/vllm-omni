@@ -284,6 +284,49 @@ def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides,
         ckpt.check_serving_contract(partition=partition, od_config=_serving_config(task_type, **overrides))
 
 
+@pytest.mark.parametrize(
+    ("is_npu", "partition", "ulysses", "tp"),
+    [(False, "ref2va", 8, 1), (True, "fl2va", 8, 1), (True, "ref2va", 1, 1), (True, "ref2va", 8, 2)],
+)
+def test_k5_requires_ascend_ref2va_sp8_tp1(tmp_path, monkeypatch, is_npu, partition, ulysses, tp):
+    from vllm_omni.diffusion.models.minimax_h3 import vdnh3
+
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setenv("K5_ENABLE", "1")
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: is_npu)
+    config = _serving_config(
+        partition, parallel_config=SimpleNamespace(ulysses_degree=ulysses, tensor_parallel_size=tp)
+    )
+
+    with pytest.raises(ValueError, match="K5_ENABLE requires Ascend Ref2VA with SP8 and TP1"):
+        ckpt.check_serving_contract(partition=partition, od_config=config)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"enable_cpu_offload": True},
+        {"additional_config": {"minimax_h3_file_backed_offload": True}},
+    ],
+)
+def test_k5_requires_exclusive_dit_offload_ownership(tmp_path, monkeypatch, overrides):
+    from vllm_omni.diffusion.models.minimax_h3 import vdnh3
+
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setenv("K5_ENABLE", "1")
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    config = _serving_config("ref2va", parallel_config=SimpleNamespace(ulysses_degree=8), **overrides)
+
+    if overrides:
+        with pytest.raises(ValueError, match="cannot be combined with another DiT offloader"):
+            ckpt.check_serving_contract(partition="ref2va", od_config=config)
+    else:
+        ckpt.check_serving_contract(partition="ref2va", od_config=config)
+
+
 def test_vdn_uses_only_target_video_from_mixed_native_packing():
     from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel

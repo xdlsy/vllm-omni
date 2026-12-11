@@ -4,8 +4,7 @@
 """Write gate and QKV projections directly in Ulysses peer-major order."""
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 _TILE = 1024
 _OFFSET_LIMIT = 2**31 - _TILE

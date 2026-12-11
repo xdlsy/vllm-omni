@@ -6,8 +6,7 @@
 import math
 
 import torch
-import triton
-import triton.language as tl
+from vllm.triton_utils import tl, triton
 
 _ALIGNMENT = 256
 _ROW_TILE = 8

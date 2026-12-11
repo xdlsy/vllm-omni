@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exercise the frozen DiT hook on CPU without loading the service."""
+"""Exercise K5 offload scopes and frozen DiT replay without loading the service."""
 
 import json
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,13 +37,12 @@ def test_record_and_replay_dit_call(tmp_path, monkeypatch):
     monkeypatch.setenv("K5_RUN_DIR", str(tmp_path))
     monkeypatch.setenv("K5_CAPTURE_CONTROL", str(tmp_path / "control.json"))
     inputs = torch.tensor([2, 4], dtype=torch.bfloat16)
-    model = Model()
-    frozen.attach(model, torch.device("cpu"))
+    forward = frozen.wrap_frozen(Model())
 
     def run(attempt, action, x, length=4, **control):
         config = dict(attempt=attempt, label=attempt, frozen_action=action, **control)
         (tmp_path / "control.json").write_text(json.dumps(config))
-        return model(x, audio=x, video_token_layout=Layout(length, (Span(1, "target"),)))
+        return forward(x, audio=x, video_token_layout=Layout(length, (Span(1, "target"),)))
 
     monkeypatch.setattr(rsi_observe, "_current_step", 0)
     run("baseline", "record", inputs)
@@ -69,3 +69,60 @@ def test_record_and_replay_dit_call(tmp_path, monkeypatch):
     assert not any(rsi_observe.profile_this_rank(chosen, 4, rank) for rank in range(8))
     assert rsi_observe.profile_this_rank({"profile": True, "profile_rank": 6}, 3, 6)
     assert not rsi_observe.profile_this_rank({"profile": True, "profile_rank": 6}, 3, 0)
+
+
+def test_k5_scope_unwinds_after_block_failure(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
+    from vllm_omni.diffusion.models.minimax_h3.k5_runtime.k5_formal_install import attach_offload
+    from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled
+
+    events = []
+
+    class Offloader:
+        @contextmanager
+        def run(self):
+            events.append("enter request")
+            try:
+                yield
+            finally:
+                events.append("exit request")
+
+        @contextmanager
+        def layer(self, index):
+            events.append(f"enter block {index}")
+            try:
+                yield
+            finally:
+                events.append(f"exit block {index}")
+
+    class Block(torch.nn.Module):
+        def forward(self, value, *, fail=False):
+            assert enabled("K5_TEST_FEATURE")
+            events.append("forward")
+            if fail:
+                raise ValueError("block failed")
+            return value + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block()])
+
+        def forward(self, value, *, fail=False):
+            return self.blocks[0](value, fail=fail)
+
+    monkeypatch.setattr(rsi_observe, "_control", lambda: {"framework_options": ["K5_TEST_FEATURE"]})
+    monkeypatch.delenv("K5_ENABLE_FROZEN", raising=False)
+    monkeypatch.delenv("K5_TEST_FEATURE", raising=False)
+    model = Model()
+    attach_offload(model, Offloader())
+    expected = ["enter request", "enter block 0", "forward", "exit block 0", "exit request"]
+
+    with pytest.raises(ValueError, match="block failed"):
+        model(1, fail=True)
+    assert events == expected
+    assert not enabled("K5_TEST_FEATURE")
+
+    events.clear()
+    assert model(1) == 2
+    assert events == expected

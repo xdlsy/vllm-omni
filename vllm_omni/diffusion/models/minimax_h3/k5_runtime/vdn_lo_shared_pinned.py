@@ -6,11 +6,11 @@ import ctypes
 import math
 import mmap
 import os
-import re
 import shutil
 import time
 from pathlib import Path
 
+import regex as re
 import torch
 import torch.distributed as dist
 

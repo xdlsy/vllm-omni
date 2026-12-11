@@ -30,6 +30,22 @@ def _mindie_ops():
     return _custom_ops
 
 
+def prepare_vdn_npu_provider(provider: str) -> None:
+    """Register the selected MindIE-SD operator before CANN takes its registry snapshot."""
+    if provider == "laser":
+        from vllm_omni.platforms.npu import is_a5
+
+        if is_a5():
+            raise ValueError("VDN Laser is unavailable on Ascend A5. Select the flash_attn provider.")
+    try:
+        ops = _mindie_ops()
+    except (ImportError, OSError) as exc:
+        raise ImportError(f"VDNH3_ATTN provider {provider!r} requires a compatible MindIE-SD build") from exc
+    operator = "laser_attention" if provider == "laser" else "eagle_block_sparse_attention"
+    if not callable(getattr(ops, operator, None)):
+        raise ImportError(f"VDNH3_ATTN provider {provider!r} requires MindIE-SD operator {operator}")
+
+
 def _laser_window(query, key, value, window, scale, input_scale):
     if query.shape[-1] != 128:
         raise ValueError("VDN Laser requires head dimension 128")
@@ -203,11 +219,11 @@ def vdn_window_attention_npu(
 _BASELINE_LASER_WINDOW = _laser_window
 _LASER_REQUEST_PROVIDERS = {"BASE": _BASELINE_LASER_WINDOW}
 _LASER_VARIANT_SHA256 = {
-    "TILEQ": "903a113ea8685b5a57e267cf17c8573889b62e454023621c77a00ccf52589a52",
-    "TILE": "f0c85ad26d284101897f15a93d3cc2a2d16e7d694c7a542f8f8c6487d67ff1b9",
-    "BOTH": "d93da16ca3073e17c5edb2fb5f408cbf4cdba96d6d84d6b6e5e9dcf8460b8756",
-    "P0": "bf1e071ed2f334097b20ea5ca2b230a48aba4f938d8fa098bcd5e63cd0eadc40",
-    "P02": "14144361d25cd077a6fb213131dbf97dff7becf7b60b9ff7175ef1c49105d516",
+    "TILEQ": "851f7d8f87355176079c520ee1783438dba634012a336e1e6e7acab10f82cddc",
+    "TILE": "f94829c3a104fa161e510240f8425991048488c3341bb8694183d5557f1ca367",
+    "BOTH": "2d04171e42886181742bac98a5c2c58aec867fbcd1ae89ac24e2a7bc582f52ad",
+    "P0": "d378a97929fa8b9b6f755b4d47952e2dc5fdf9aee0dbcd935ff134dfabb11eda",
+    "P02": "432eb79d9a4657f0661d9025482f5d13d677e0b9a998b10816d5ad5e77ac4abc",
 }
 
 
@@ -221,8 +237,11 @@ def select_laser_for_request(variant):
         expected = _LASER_VARIANT_SHA256[variant]
         name = f"_rsi_{variant.lower()}"
         path = Path(__file__).with_name(f"vdnh3_npu{name}.py")
-        assert hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == expected
+        if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != expected:
+            raise ImportError(f"VDN Laser variant {variant!r} does not match its source checksum")
         spec = importlib.util.spec_from_file_location(f"{__package__}.{name}", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load VDN Laser variant {variant!r} from {path}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         _LASER_REQUEST_PROVIDERS[variant] = module._laser_window

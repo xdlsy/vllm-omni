@@ -54,15 +54,13 @@ def _padded_gather_plan(window, device):
     return tuple(plan)
 
 
-
-
 def value_scale(peak, input_scale):
     if not math.isfinite(peak):
         raise FloatingPointError("VDN Laser received non-finite V in the valid prefix")
     return max(input_scale, 2.0 ** math.ceil(math.log2(max(peak / 32768, 1.0))))
 
 
-_guard_copy_streams = {}
+_guard_copy_streams: dict[torch.device, torch.Stream] = {}
 _guard_readbacks = local()
 
 

@@ -303,20 +303,24 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if os.getenv("K5_ENABLE") != "1" and any(
-            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
-        ):
-            raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
         ulysses = int(getattr(parallel, "ulysses_degree", 1) or 1)
-        if any(int(getattr(parallel, name, 1) or 1) != 1 for name in ("ring_degree", "allgather_degree")):
-            raise ValueError("VDN-H3 SP supports pure Ulysses")
-        if ulysses != 1 and not (
-            ulysses == 8
-            and int(getattr(parallel, "tensor_parallel_size", 1) or 1) == 1
-            and current_omni_platform.is_npu()
-        ):
-            raise ValueError("VDN-H3 sequence parallelism requires Ascend SP8 and TP1")
+        pure_ulysses = all(int(getattr(parallel, name, 1) or 1) == 1 for name in ("ring_degree", "allgather_degree"))
+        k5_enabled = os.getenv("K5_ENABLE") == "1"
+        if k5_enabled:
+            tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+            if not (
+                partition == "ref2va" and current_omni_platform.is_npu() and pure_ulysses and ulysses == 8 and tp == 1
+            ):
+                raise ValueError("K5_ENABLE requires Ascend Ref2VA with SP8 and TP1")
+        elif not pure_ulysses or ulysses != 1:
+            raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
+
         resolved_offload = resolve_offload(od_config)
+        if k5_enabled and (
+            (resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT))
+            or (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
+        ):
+            raise ValueError("K5 manages DiT weights and cannot be combined with another DiT offloader")
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
@@ -338,9 +342,7 @@ class VDNCheckpoint:
         if partition == "ref2va" or current_omni_platform.is_npu():
             if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA requires BF16 weights")
-            if (
-                resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT)
-            ):
+            if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA requires a resident DiT")
             if getattr(od_config, "step_execution", False) and getattr(od_config, "max_num_seqs", 1) != 1:
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA supports single-request step execution only")
@@ -598,8 +600,14 @@ class VDNLinearBranch(nn.Module):
         return state.to(k.dtype)
 
     def forward(
-        self, x: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: VDNLayout,
-        *, redistributed=None,
+        self,
+        x: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        window: VDNLayout,
+        *,
+        redistributed=None,
     ) -> tuple[slice, torch.Tensor] | None:
         """Readout of the video rows the branch covers: ``(rows, [rows, heads*d])``.
 
@@ -670,10 +678,12 @@ class VDNLinearBranch(nn.Module):
             )
 
             native_shape = (
-                q.device.type == 'npu' and q.dtype == torch.bfloat16
+                q.device.type == "npu"
+                and q.dtype == torch.bfloat16
                 and k.dtype == v.dtype == q.dtype
                 and (frames, heads, per_frame, head_dim) == (35, 7, 1008, 128)
-                and short_conv is not None and set(short_conv) == {'k', 'v'}
+                and short_conv is not None
+                and set(short_conv) == {"k", "v"}
                 and all(s.shape == (896, 1, 5, 5) and t.shape == (896, 5) for s, t in short_conv.values())
             )
             compact = select_vdn_compact(self._npu_frontend, native_shape) if redistributed is None else native_shape
@@ -685,7 +695,10 @@ class VDNLinearBranch(nn.Module):
 
                 frontend = vdn_forward_from_features
             frontend_inputs = (
-                raw_frames(q), raw_frames(k), raw_frames(v), video_beta.contiguous(),
+                raw_frames(q),
+                raw_frames(k),
+                raw_frames(v),
+                video_beta.contiguous(),
                 torch.tensor(clipped, dtype=torch.int64, device="cpu"),
             )
             frontend_options = dict(
@@ -709,13 +722,16 @@ class VDNLinearBranch(nn.Module):
                 from .vdn_shallow_dispatch import try_shallow
 
                 readout = try_shallow(
-                    self._npu_frontend, frontend_inputs, frontend_options,
+                    self._npu_frontend,
+                    frontend_inputs,
+                    frontend_options,
                     allow_temp=enabled("K5_VDN_SHALLOW_TEMP_SPEC"),
                 )
             used_shallow = readout is not None
             if readout is None:
                 readout = frontend(
-                    *frontend_inputs, **frontend_options,
+                    *frontend_inputs,
+                    **frontend_options,
                     **({"require_native": True} if require_native else {}),
                 )
             if full or used_shallow:

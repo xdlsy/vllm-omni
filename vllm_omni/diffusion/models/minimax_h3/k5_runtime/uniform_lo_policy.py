@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Topology and slot rules for the uniform K5 weight-prefetch policy."""
 
-import re
 from collections import Counter
+
+import regex as re
 
 STRIPE_BYTES = 256 * 1024**2
 NODE_HEADROOM_BYTES = 2 * 1024**3

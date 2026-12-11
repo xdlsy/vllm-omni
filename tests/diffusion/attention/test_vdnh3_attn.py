@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import hashlib
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -66,12 +68,25 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
     assert spec.backend_kwargs() == options
     assert "npu" in VDNAttentionBackend.supported_platforms
     monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
-    monkeypatch.setattr(FlashAttentionImpl, "__init__", lambda self, **kw: vars(self).update(kw))
+
+    def fake_flash_init(self, *, causal, softmax_scale, **_kwargs):
+        self.causal = causal
+        self.softmax_scale = softmax_scale
+
+    monkeypatch.setattr(FlashAttentionImpl, "__init__", fake_flash_init)
+    prepared: list[str] = []
+    monkeypatch.setattr(vdnh3_npu, "prepare_vdn_npu_provider", prepared.append)
     impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs=spec.backend_kwargs())
+    assert prepared == ([] if provider == "flash_attn" else [provider])
     window = VDNLayout(5, 1, 2, 3, 1, 1, 1, 0)
     q = torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16)
     calls = []
-    monkeypatch.setattr(vdnh3_npu, "vdn_window_attention_npu", lambda *args, **kw: calls.append((args, kw)) or q)
+
+    def record_dispatch(*args, **kwargs):
+        calls.append((args, kwargs))
+        return q
+
+    monkeypatch.setattr(vdnh3_npu, "vdn_window_attention_npu", record_dispatch)
     metadata = AttentionMetadata(extra={"vdn_window": window, "laser_input_scale": 8.0})
     assert impl.forward_npu(q, q, q, metadata) is q
     args, kw = calls.pop()
@@ -101,6 +116,43 @@ def test_vdn_invalid_provider_config(backend, provider, sparsity):
         AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_sparsity=sparsity)
 
 
+def test_vdn_laser_variants_match_packaged_sources():
+    from vllm_omni.diffusion.attention.backends import vdnh3_npu
+
+    root = Path(vdnh3_npu.__file__).parent
+    for variant, digest in vdnh3_npu._LASER_VARIANT_SHA256.items():
+        source = (root / f"vdnh3_npu_rsi_{variant.lower()}.py").read_bytes()
+        assert hashlib.sha256(source.replace(b"\r\n", b"\n")).hexdigest() == digest, variant
+
+
+@pytest.mark.parametrize(
+    ("provider", "operator"), [("laser", "laser_attention"), ("eagle_bsa", "eagle_block_sparse_attention")]
+)
+def test_vdn_npu_provider_checks_selected_mindie_operator(monkeypatch, provider, operator):
+    from vllm_omni.diffusion.attention.backends import vdnh3_npu
+    from vllm_omni.platforms import npu
+
+    monkeypatch.setattr(npu, "is_a5", lambda: False)
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace())
+    with pytest.raises(ImportError, match=operator):
+        vdnh3_npu.prepare_vdn_npu_provider(provider)
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(**{operator: lambda: None}))
+    vdnh3_npu.prepare_vdn_npu_provider(provider)
+
+
+def test_vdn_laser_rejected_on_a5_before_mindie_import(monkeypatch):
+    from vllm_omni.diffusion.attention.backends import vdnh3_npu
+    from vllm_omni.platforms import npu
+
+    monkeypatch.setattr(npu, "is_a5", lambda: True)
+    monkeypatch.setattr(
+        vdnh3_npu, "_mindie_ops", lambda: pytest.fail("A5 must reject Laser before importing MindIE-SD")
+    )
+    with pytest.raises(ValueError, match="unavailable on Ascend A5"):
+        vdnh3_npu.prepare_vdn_npu_provider("laser")
+
+
 @pytest.mark.parametrize("frames", [6, 21])
 def test_flash_npu_uses_only_valid_window_keys(monkeypatch, frames):
     from vllm_omni.diffusion.attention.backends import vdnh3_attn
@@ -122,9 +174,7 @@ def test_flash_npu_uses_only_valid_window_keys(monkeypatch, frames):
         )
 
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=fusion))
-    impl = VDNAttentionImpl(
-        num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs={"vdn_npu_provider": "flash_attn"}
-    )
+    impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125)
     window = VDNLayout(7 + frames * 2, 2, 5, frames, 1, 2, 5, 1)
     q, k, v = [torch.randn(1, window.used + 3, 2, 128).bfloat16() for _ in range(3)]
     actual = impl.forward(q, k, v, AttentionMetadata(extra={"vdn_window": window}))

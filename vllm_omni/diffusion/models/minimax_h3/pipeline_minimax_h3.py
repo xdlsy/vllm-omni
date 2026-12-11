@@ -1514,6 +1514,7 @@ class MiniMaxH3Pipeline(
                 self.transformer.enable_vdn(self._vdn.config)
             if self._k5_enabled:
                 from vllm_omni.diffusion.models.minimax_h3.k5_runtime.k5_formal_install import install
+
                 with torch.device("cpu"):
                     self._k5_profile_names, self._k5_profile_offloader = install(
                         self.transformer, self._vdn, self.device, model_path / transformer_component
@@ -2983,6 +2984,7 @@ class MiniMaxH3Pipeline(
         step_profiler = None
         if self._k5_enabled:
             from vllm_omni.diffusion.models.minimax_h3.k5_runtime.cross_step_prefetch import bind_euler_pass
+
             step_profiler = bind_euler_pass(
                 rsi_observe.step_context, total_steps=denoise_steps, sampler=inputs["sampler"]
             )

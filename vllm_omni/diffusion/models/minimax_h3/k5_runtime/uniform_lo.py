@@ -5,10 +5,10 @@
 import ctypes
 import json
 import os
-import re
 import subprocess
 from pathlib import Path
 
+import regex as re
 import torch
 import torch.distributed as dist
 

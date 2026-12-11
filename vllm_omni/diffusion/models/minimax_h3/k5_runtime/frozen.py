@@ -37,10 +37,9 @@ def _compare(expected, actual):
     }
 
 
-def attach(model, device):
+def wrap_frozen(forward):
     if os.environ.get("K5_ENABLE_FROZEN") != "1":
-        return
-    forward = model.forward
+        return forward
 
     @wraps(forward)
     def frozen_forward(*args, **kwargs):
@@ -103,4 +102,4 @@ def attach(model, device):
         (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
         return value
 
-    model.forward = frozen_forward
+    return frozen_forward

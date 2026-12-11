@@ -172,7 +172,7 @@ def mindiesd_tracker(monkeypatch: pytest.MonkeyPatch):
         ("FLASH_ATTN_HUB", True),
         ("FLASH_ATTN_3_HUB", True),
         ("RAINFUSION_ATTN", True),
-        ("VDNH3_ATTN", True),
+        ("VDNH3_ATTN", False),
         # Backends that never reach mindiesd must not trigger the import.
         ("TORCH_SDPA", False),
     ],

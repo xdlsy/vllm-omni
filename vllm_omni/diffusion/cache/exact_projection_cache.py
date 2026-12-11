@@ -134,10 +134,10 @@ class ExactProjectionCache:
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 
         world_size = get_tensor_model_parallel_world_size()
-        prepared_votes = getattr(self, '_rsi_prepared_votes', None)
+        prepared_votes = getattr(self, "_rsi_prepared_votes", None)
         if prepared_votes is not None:
             all_rank_hit = prepared_votes[name]
-            assert not all_rank_hit or hit, 'AdaLN weight or settings changed during the experimental DiT step'
+            assert not all_rank_hit or hit, "AdaLN weight or settings changed during the experimental DiT step"
             hit = all_rank_hit
         elif world_size > 1:
             vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)

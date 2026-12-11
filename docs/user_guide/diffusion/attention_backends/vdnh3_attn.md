@@ -82,11 +82,17 @@ flag with this DiT-specific configuration for the Flash Attention baseline:
 --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"flash_attn"}}}'
 ```
 
-| Provider | Window calculation |
-| --- | --- |
-| `flash_attn` | `torch_npu.npu_fusion_attention` over all legal keys in each window |
-| `laser` | MindIE-SD Laser over the same keys, with scoped KV reuse and bounded overflow recovery. This is the Ascend default |
-| `eagle_bsa` | MindIE-SD Eagle over legal keys in TND layout. `vdn_npu_sparsity` defaults to 0. Set it to 0.8 in the DiT configuration to evaluate block selection |
+| Provider | Window calculation | Ascend requirements |
+| --- | --- | --- |
+| `flash_attn` | Exact `torch_npu.npu_fusion_attention` over the window. This is the default | A2 or A5 with a compatible `torch_npu` build. No MindIE-SD dependency for window attention |
+| `laser` | Exact MindIE-SD Laser over the same window, with scoped KV reuse and bounded overflow recovery | A2 with the MindIE-SD Laser operator. A5 rejects this provider |
+| `eagle_bsa` | MindIE-SD Eagle over the window in TND layout | Compatible MindIE-SD build with Eagle for the target device |
+
+`VDNH3_ATTN` validates the explicitly selected Laser or Eagle provider at
+initialization. A missing or incompatible MindIE-SD operator raises an error.
+Select `flash_attn` to use native window attention. For Eagle,
+`vdn_npu_sparsity` defaults to 0. To evaluate pruning, set it explicitly in
+the DiT configuration.
 
 The explicit combination of `--task-type ref2va`, the official VDN adapter,
 and `VDNH3_ATTN` loads the FL2VA-trained adapter into the native Ref2VA

@@ -1886,6 +1886,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             if getattr(self, "_k5_enabled", False):
                 from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
+
                 rsi_observe.prepare_adaln_cache(
                     self.adaln_cache, t_emb, self, digest=adaln_step.digest if adaln_step is not None else None
                 )
