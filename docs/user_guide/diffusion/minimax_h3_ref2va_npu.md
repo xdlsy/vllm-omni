@@ -55,11 +55,11 @@ the patch with `git apply --ignore-space-change /path/to/fla_npu_vdn_video_only.
 before building the wheel.
 
 Set the top-level `minimax_h3_vdn_dynamic_video` key in `--additional-config`
-to `true` to let vLLM-Omni enable deterministic algorithms during the VDN call.
-The key defaults to `false` and then inherits the caller's deterministic setting.
+to `true` to select the dynamic video kernel when the device and tensor layout
+are supported. The key defaults to `false`. The dynamic video dispatch works
+with either PyTorch deterministic setting and leaves that setting untouched.
 With the selector installed, FLA-NPU always uses its eager FP32 frontend for
-frame decay and prompt state. Its dynamic video kernel can run in deterministic
-mode for supported shapes, devices, and tensor layouts.
+frame decay and prompt state.
 
 ```bash
 additional_config="$(python - "$FUSED_DIR" "$W8A8_DIR" <<'PY'

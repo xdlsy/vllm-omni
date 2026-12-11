@@ -555,26 +555,20 @@ def _outside_window_state(
 
 
 @contextmanager
-def _strict_npu_vdn_precision(*, deterministic: bool = False) -> Iterator[None]:
+def _strict_npu_vdn_precision() -> Iterator[None]:
     """Scope the precision requirements to a single Ascend VDN call."""
     matmul, conv = torch.npu.matmul, torch.npu.conv
     previous_hf32 = matmul.allow_hf32, conv.allow_hf32
-    enable_determinism = deterministic and not torch.are_deterministic_algorithms_enabled()
-    if not (any(previous_hf32) or enable_determinism):
+    if not any(previous_hf32):
         yield
         return
 
-    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled() if enable_determinism else False
     try:
         matmul.allow_hf32 = False
         conv.allow_hf32 = False
-        if enable_determinism:
-            torch.use_deterministic_algorithms(True)
         yield
     finally:
         matmul.allow_hf32, conv.allow_hf32 = previous_hf32
-        if enable_determinism:
-            torch.use_deterministic_algorithms(False, warn_only=previous_warn_only)
 
 
 def _load_npu_vdn_frontend(*, dynamic_video: bool = False):
@@ -585,10 +579,16 @@ def _load_npu_vdn_frontend(*, dynamic_video: bool = False):
             "VDN-H3 on Ascend requires fla_npu.ops.vdn.vdn_forward_from_features "
             "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
         ) from e
-    if "fuse_frontend" in inspect.signature(vdn_forward_from_features).parameters:
-        return functools.partial(vdn_forward_from_features, fuse_frontend=False)
+    parameters = inspect.signature(vdn_forward_from_features).parameters
+    if "fuse_frontend" in parameters:
+        if "dynamic_video" in parameters:
+            return functools.partial(vdn_forward_from_features, fuse_frontend=False, dynamic_video=dynamic_video)
+        if not dynamic_video:
+            return functools.partial(vdn_forward_from_features, fuse_frontend=False)
     if dynamic_video:
-        raise ImportError("minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend option")
+        raise ImportError(
+            "minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend and dynamic_video options"
+        )
 
     def call_legacy_frontend(*args, **kwargs):
         if torch.are_deterministic_algorithms_enabled():
@@ -742,11 +742,7 @@ class VDNLinearBranch(nn.Module):
                 short_conv=short_conv,
                 frame_size=grid[1:],
             )
-            precision = (
-                _strict_npu_vdn_precision(deterministic=self.config.npu_dynamic_video)
-                if q.device.type == "npu"
-                else nullcontext()
-            )
+            precision = _strict_npu_vdn_precision() if q.device.type == "npu" else nullcontext()
             with precision:
                 readout = self._npu_frontend(*frontend_inputs, **frontend_options)
         else:

@@ -133,7 +133,21 @@ def test_npu_linear_branch_matches_torch_reference(monkeypatch, local_projection
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("dynamic_video", [False, True])
-def test_vdn_selects_fp32_frontend_when_available(monkeypatch, dynamic_video):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_vdn_selects_dynamic_video_independently_of_determinism(monkeypatch, dynamic_video, deterministic):
+    module = ModuleType("fla_npu.ops.vdn")
+
+    def frontend(*, fuse_frontend=True, dynamic_video=None):
+        return fuse_frontend, dynamic_video, torch.are_deterministic_algorithms_enabled()
+
+    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+    assert vdnh3._load_npu_vdn_frontend(dynamic_video=dynamic_video)() == (False, dynamic_video, deterministic)
+
+
+@pytest.mark.cpu
+def test_dynamic_vdn_requires_an_explicit_video_selector(monkeypatch):
     module = ModuleType("fla_npu.ops.vdn")
 
     def frontend(*, fuse_frontend=True):
@@ -141,20 +155,8 @@ def test_vdn_selects_fp32_frontend_when_available(monkeypatch, dynamic_video):
 
     monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
-    assert vdnh3._load_npu_vdn_frontend(dynamic_video=dynamic_video)() is False
-
-
-@pytest.mark.cpu
-def test_dynamic_vdn_rejects_frontend_without_fusion_control(monkeypatch):
-    module = ModuleType("fla_npu.ops.vdn")
-
-    def frontend():
-        return None
-
-    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    with pytest.raises(ImportError, match="fuse_frontend"):
+    assert vdnh3._load_npu_vdn_frontend()() is False
+    with pytest.raises(ImportError, match="dynamic_video"):
         vdnh3._load_npu_vdn_frontend(dynamic_video=True)
 
 
@@ -181,10 +183,10 @@ def test_legacy_vdn_frontend_requires_fusion_control_for_deterministic_calls(mon
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    ("previous", "warn_only", "requested"),
-    [(False, False, False), (False, True, True), (True, True, True)],
+    ("deterministic", "warn_only"),
+    [(False, False), (True, True)],
 )
-def test_vdn_frontend_restores_npu_precision_on_error(monkeypatch, previous, warn_only, requested):
+def test_vdn_frontend_restores_npu_precision_on_error(monkeypatch, deterministic, warn_only):
     hf32 = SimpleNamespace(
         matmul=SimpleNamespace(allow_hf32=True),
         conv=SimpleNamespace(allow_hf32=False),
@@ -192,14 +194,14 @@ def test_vdn_frontend_restores_npu_precision_on_error(monkeypatch, previous, war
     monkeypatch.setattr(torch, "npu", hf32, raising=False)
     original = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
     try:
-        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
         with pytest.raises(RuntimeError, match="frontend failed"):
-            with vdnh3._strict_npu_vdn_precision(deterministic=requested):
-                assert torch.are_deterministic_algorithms_enabled() == (previous or requested)
+            with vdnh3._strict_npu_vdn_precision():
+                assert torch.are_deterministic_algorithms_enabled() == deterministic
                 assert not hf32.matmul.allow_hf32
                 assert not hf32.conv.allow_hf32
                 raise RuntimeError("frontend failed")
-        assert torch.are_deterministic_algorithms_enabled() == previous
+        assert torch.are_deterministic_algorithms_enabled() == deterministic
         assert torch.is_deterministic_algorithms_warn_only_enabled() == warn_only
         assert hf32.matmul.allow_hf32
         assert not hf32.conv.allow_hf32
