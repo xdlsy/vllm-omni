@@ -91,13 +91,13 @@ def _laser_window(query, key, value, window, scale, input_scale):
     packed = None
     if kernels is not None and bank_bytes >= _LASER_JOINT_BANK_MIN_BYTES:
         packed = kernels.pack_key_value(key, value, window.used, window.used + bank_padding, input_scale, value_scale)
-    if packed is None:
+    if kernels is not None and packed is not None:
+        key_bank, value_bank = kernels.split_key_value(packed)
+    else:
         key_bank = (key[:, : window.used] / input_scale).transpose(1, 2)
         value_bank = (used_value / value_scale).transpose(1, 2).to(torch.float16)
         key_bank = F.pad(key_bank, (0, 0, 0, bank_padding)).contiguous()
         value_bank = F.pad(value_bank, (0, 0, 0, bank_padding)).contiguous()
-    else:
-        key_bank, value_bank = kernels.split_key_value(packed)
 
     dense_key, dense_value = key_bank, value_bank
     if bank_padding != dense_padding and any(indices is None for _, _, indices, _ in plan):
@@ -116,7 +116,7 @@ def _laser_window(query, key, value, window, scale, input_scale):
 
         if indices is None:
             key_slice, value_slice = dense_key, dense_value
-        elif packed is not None:
+        elif kernels is not None and packed is not None:
             key_slice, value_slice = kernels.split_key_value(packed.index_select(2, indices))
         else:
             key_slice, value_slice = key_bank.index_select(2, indices), value_bank.index_select(2, indices)
