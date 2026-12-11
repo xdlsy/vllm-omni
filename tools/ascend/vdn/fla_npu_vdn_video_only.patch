@@ -1,0 +1,29 @@
+--- a/torch_custom/fla_npu/fla_npu/ops/vdn/frontend.py
++++ b/torch_custom/fla_npu/fla_npu/ops/vdn/frontend.py
+@@ -102,6 +102,10 @@
+ def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weight,
+                               dt_bias,a_log,text_k=None,text_v=None,text_beta=None,
+-                              short_conv=None,frame_size=None,frame_tile=None,value_first=False):
+-    """Use local-head alpha weights; text K/V are [L,H,128], beta [L,H] or [L,H,1], post-sigmoid."""
++                              short_conv=None,frame_size=None,frame_tile=None,value_first=False,
++                              fuse_frontend=True):
++    """Use local-head alpha weights; text K/V are [L,H,128], beta is post-sigmoid.
++
++    Set fuse_frontend=False to compute alpha and text state before video dispatch.
++    """
+     if torch.is_grad_enabled():
+         raise ValueError("vdn_forward_from_features requires an inference or no_grad context")
+@@ -141,5 +145,5 @@
+             tk=tv=tb=q.new_empty(0)
+         tables=None
+-        if (_manual._HAS_KERNEL and down_weight.shape[0]==128 and 64<=f<=96 and 4<=h<=16
++        if (fuse_frontend and _manual._HAS_KERNEL and down_weight.shape[0]==128 and 64<=f<=96 and 4<=h<=16
+             and s==405 and 0<mean.shape[1]<=65536 and length<=min(4096,f*s) and not torch.npu.is_current_stream_capturing()
+             and not torch.npu.matmul.allow_hf32 and torch.are_deterministic_algorithms_enabled()):
+@@ -147,5 +151,5 @@
+             if soc is not None:
+                 tables=_device_tables(q.device,torch.npu.current_stream(q.device).stream_id,f,h,mean.shape[1],length,soc)
+-        if (tables is None and down_weight.shape[0] == 128 and 1 <= f <= 1024 and 1 <= h <= 64
++        if (fuse_frontend and tables is None and down_weight.shape[0] == 128 and 1 <= f <= 1024 and 1 <= h <= 64
+                 and 0 < s and 0 < mean.shape[1] <= 65536 and length <= 65536
+                 and torch.are_deterministic_algorithms_enabled() and not torch.npu.is_current_stream_capturing()

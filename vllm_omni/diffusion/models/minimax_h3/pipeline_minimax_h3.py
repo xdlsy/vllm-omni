@@ -1499,6 +1499,11 @@ class MiniMaxH3Pipeline(
             )
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
+        vdn_dynamic_video = additional_config.get("minimax_h3_vdn_dynamic_video", False)
+        if not isinstance(vdn_dynamic_video, bool):
+            raise ValueError("minimax_h3_vdn_dynamic_video must be a boolean")
+        if vdn_dynamic_video and (self._vdn is None or self.device.type != "npu"):
+            raise ValueError("minimax_h3_vdn_dynamic_video requires a VDN-H3 checkpoint on Ascend")
         if self._vdn is not None:
             if modular:
                 raise ValueError("VDN-H3 requires the native MiniMax-H3 checkpoint partitions")
@@ -1512,7 +1517,7 @@ class MiniMaxH3Pipeline(
             )
             # The hybrid modules must exist before the branch tensors stream in.
             with torch.device("meta") if self._ascend_vdn_offload is not None else nullcontext():
-                self.transformer.enable_vdn(self._vdn.config)
+                self.transformer.enable_vdn(replace(self._vdn.config, npu_dynamic_video=vdn_dynamic_video))
             if self._ascend_vdn_offload is not None:
                 from .ascend_vdn_offload import install_ascend_vdn_offload
 

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import copy
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -39,7 +41,7 @@ def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, lo
     hidden = heads * dim
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     frontend = Mock()
-    monkeypatch.setattr(vdnh3, "_load_npu_vdn_frontend", lambda: frontend)
+    monkeypatch.setattr(vdnh3, "_load_npu_vdn_frontend", lambda *, dynamic_video: frontend)
     config = vdnh3.VDNConfig(2, 1, "both", True, True, "alpha", ("k", "v"))
     branch = vdnh3.VDNLinearBranch(hidden, heads, dim, config, prefix="test")
     window = VDNLayout(82, text_len, 8, 12, 2, 3, 2, 1, "both")
@@ -127,3 +129,58 @@ def test_npu_linear_branch_matches_torch_reference(monkeypatch, local_projection
     assert rows == ref_rows
     error = (actual.float().cpu() - expected.float()).norm() / expected.float().norm()
     assert error < 0.03
+
+
+@pytest.mark.cpu
+def test_dynamic_vdn_selects_video_only_frontend(monkeypatch):
+    module = ModuleType("fla_npu.ops.vdn")
+
+    def frontend(*, fuse_frontend=True):
+        return fuse_frontend
+
+    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert vdnh3._load_npu_vdn_frontend() is frontend
+    assert vdnh3._load_npu_vdn_frontend(dynamic_video=True)() is False
+
+
+@pytest.mark.cpu
+def test_dynamic_vdn_rejects_frontend_without_fusion_control(monkeypatch):
+    module = ModuleType("fla_npu.ops.vdn")
+
+    def frontend():
+        return None
+
+    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert vdnh3._load_npu_vdn_frontend() is frontend
+    with pytest.raises(ImportError, match="fuse_frontend"):
+        vdnh3._load_npu_vdn_frontend(dynamic_video=True)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("previous", "warn_only", "requested"),
+    [(False, False, False), (False, True, True), (True, True, True)],
+)
+def test_vdn_frontend_restores_npu_precision_on_error(monkeypatch, previous, warn_only, requested):
+    hf32 = SimpleNamespace(
+        matmul=SimpleNamespace(allow_hf32=True),
+        conv=SimpleNamespace(allow_hf32=False),
+    )
+    monkeypatch.setattr(torch, "npu", hf32, raising=False)
+    original = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
+        with pytest.raises(RuntimeError, match="frontend failed"):
+            with vdnh3._strict_npu_vdn_precision(deterministic=requested):
+                assert torch.are_deterministic_algorithms_enabled() == (previous or requested)
+                assert not hf32.matmul.allow_hf32
+                assert not hf32.conv.allow_hf32
+                raise RuntimeError("frontend failed")
+        assert torch.are_deterministic_algorithms_enabled() == previous
+        assert torch.is_deterministic_algorithms_warn_only_enabled() == warn_only
+        assert hf32.matmul.allow_hf32
+        assert not hf32.conv.allow_hf32
+    finally:
+        torch.use_deterministic_algorithms(original[0], warn_only=original[1])

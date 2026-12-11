@@ -33,6 +33,7 @@ and the branch tensors follow the base stream.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
@@ -93,6 +94,7 @@ class VDNConfig:
     enable_text_state: bool
     bridge: str
     short_conv: tuple[str, ...]
+    npu_dynamic_video: bool = False
 
     @classmethod
     def from_transform(cls, config: Mapping[str, Any], *, head_dim: int) -> VDNConfig:
@@ -547,22 +549,29 @@ def _outside_window_state(
 
 
 @contextmanager
-def _strict_npu_vdn_precision() -> Iterator[None]:
-    """Scope the VDN FP32 solve's precision requirements to Ascend denoising."""
+def _strict_npu_vdn_precision(*, deterministic: bool = False) -> Iterator[None]:
+    """Scope the precision requirements to a single Ascend VDN call."""
     matmul, conv = torch.npu.matmul, torch.npu.conv
-    previous = matmul.allow_hf32, conv.allow_hf32
-    if not any(previous):
+    previous_hf32 = matmul.allow_hf32, conv.allow_hf32
+    enable_determinism = deterministic and not torch.are_deterministic_algorithms_enabled()
+    if not (any(previous_hf32) or enable_determinism):
         yield
         return
+
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled() if enable_determinism else False
     try:
         matmul.allow_hf32 = False
         conv.allow_hf32 = False
+        if enable_determinism:
+            torch.use_deterministic_algorithms(True)
         yield
     finally:
-        matmul.allow_hf32, conv.allow_hf32 = previous
+        matmul.allow_hf32, conv.allow_hf32 = previous_hf32
+        if enable_determinism:
+            torch.use_deterministic_algorithms(False, warn_only=previous_warn_only)
 
 
-def _load_npu_vdn_frontend():
+def _load_npu_vdn_frontend(*, dynamic_video: bool = False):
     try:
         from fla_npu.ops.vdn import vdn_forward_from_features
     except ImportError as e:
@@ -570,6 +579,10 @@ def _load_npu_vdn_frontend():
             "VDN-H3 on Ascend requires fla_npu.ops.vdn.vdn_forward_from_features "
             "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
         ) from e
+    if dynamic_video:
+        if "fuse_frontend" not in inspect.signature(vdn_forward_from_features).parameters:
+            raise ImportError("minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend option")
+        return functools.partial(vdn_forward_from_features, fuse_frontend=False)
     return vdn_forward_from_features
 
 
@@ -582,7 +595,7 @@ class VDNLinearBranch(nn.Module):
         if current_omni_platform.is_npu():
             if config.bridge != "alpha" or head_dim != 128:
                 raise ValueError("VDN-H3 on Ascend requires the alpha bridge and head_dim=128")
-            self._npu_frontend = _load_npu_vdn_frontend()
+            self._npu_frontend = _load_npu_vdn_frontend(dynamic_video=config.npu_dynamic_video)
         local_heads = heads // get_tensor_model_parallel_world_size()
         self.config = config
         self.short_conv = _ShortConv(local_heads * head_dim, config.short_conv) if config.short_conv else None
@@ -717,7 +730,11 @@ class VDNLinearBranch(nn.Module):
                 short_conv=short_conv,
                 frame_size=grid[1:],
             )
-            precision = _strict_npu_vdn_precision() if q.device.type == "npu" else nullcontext()
+            precision = (
+                _strict_npu_vdn_precision(deterministic=self.config.npu_dynamic_video)
+                if q.device.type == "npu"
+                else nullcontext()
+            )
             with precision:
                 readout = self._npu_frontend(*frontend_inputs, **frontend_options)
         else:

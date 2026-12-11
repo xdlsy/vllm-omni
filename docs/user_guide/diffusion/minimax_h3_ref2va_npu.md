@@ -46,6 +46,19 @@ Set `API_PORT` to an available port. Use `--additional-config` to select the
 prepared overlays. `num_slots` accepts 2 or 3 and defaults to 3. Every rank
 must be able to read the checkpoint and overlays.
 
+To opt in to the dynamic single-kernel video path, build FLA-NPU from
+[revision c4ebf60](https://github.com/flashserve/flash-linear-attention-npu/commit/c4ebf60ee5919eb59b05d760a665fd432b25fd98)
+with the [frontend selector patch](../../../tools/ascend/vdn/fla_npu_vdn_video_only.patch)
+and install the matching native operators. In the FLA-NPU checkout, apply
+the patch with `git apply --ignore-space-change /path/to/fla_npu_vdn_video_only.patch`
+before building the wheel.
+
+Set the top-level `minimax_h3_vdn_dynamic_video` key in `--additional-config`
+to `true`. It defaults to `false`. With the option enabled, FLA-NPU computes
+frame decay and prompt state using its eager FP32 frontend. vLLM-Omni enables
+deterministic algorithms during the VDN call so FLA-NPU can dispatch the
+dynamic video kernel for supported input shapes, devices, and tensor layouts.
+
 ```bash
 additional_config="$(python - "$FUSED_DIR" "$W8A8_DIR" <<'PY'
 import json
