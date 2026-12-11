@@ -187,7 +187,6 @@ class VDNAttentionBackend(FlashAttentionBackend):
     @classmethod
     def validate_available(cls) -> None:
         if current_omni_platform.is_npu():
-            # The concrete NPU provider is selected from the DiT AttentionSpec.
             return
         if current_omni_platform.is_xpu():
             # The window is exact dense attention; SDPA is always available on

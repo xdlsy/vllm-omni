@@ -35,7 +35,6 @@ def local_projections(monkeypatch):
 @pytest.mark.cpu
 @pytest.mark.parametrize("text_len", [0, 3])
 def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, local_projections, text_len):
-    # A CPU recording frontend exercises the integration through the ordinary branch forward.
     heads, dim = 2, 128
     hidden = heads * dim
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
@@ -44,7 +43,6 @@ def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, lo
     config = vdnh3.VDNConfig(2, 1, "both", True, True, "alpha", ("k", "v"))
     branch = vdnh3.VDNLinearBranch(hidden, heads, dim, config, prefix="test")
     window = VDNLayout(82, text_len, 8, 12, 2, 3, 2, 1, "both")
-    # Typical TP-local q/k/v are noncontiguous views into one packed projection.
     q, k, v = torch.randn(85, 3, heads, dim, dtype=torch.bfloat16).unbind(1)
     x = torch.randn(85, hidden, dtype=torch.bfloat16)
     beta_logits = torch.randn(85, heads, dtype=torch.bfloat16)
@@ -76,7 +74,6 @@ def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, lo
         weight = getattr(branch.short_conv, f"{name}_tm").weight
         assert temporal.shape == (hidden, 5) and temporal.data_ptr() == weight.data_ptr()
     assert kwargs["down_weight"] is branch.alpha.down.weight
-    # The frontend receives views so it can consume the local head range.
     for name, parameter in (
         ("up_weight", branch.alpha.up.weight),
         ("dt_bias", branch.alpha.dt_bias),

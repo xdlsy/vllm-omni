@@ -31,7 +31,6 @@ complete ``[seq, 5120]`` hidden state.
 from __future__ import annotations
 
 import itertools
-import os
 import re
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -1053,7 +1052,7 @@ def _get_vision_position_ids(
     return torch.stack([position_temporal, position_height, position_width], dim=0)
 
 
-def _get_rope_index_on_tensor_device(
+def _get_rope_index(
     input_ids: torch.Tensor,
     mm_token_type_ids: torch.Tensor,
     image_grid_thw: torch.Tensor | None,
@@ -1115,34 +1114,6 @@ def _get_rope_index_on_tensor_device(
         mrope_position_deltas.append(llm_positions.max() + 1 - len(current_input_ids))
     mrope_position_deltas = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
     return position_ids, mrope_position_deltas
-
-
-def _get_rope_index(
-    input_ids: torch.Tensor,
-    mm_token_type_ids: torch.Tensor,
-    image_grid_thw: torch.Tensor | None,
-    video_grid_thw: torch.Tensor | None,
-    attention_mask: torch.Tensor | None,
-    spatial_merge_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if os.getenv("K5_ENABLE") != "1":
-        return _get_rope_index_on_tensor_device(
-            input_ids, mm_token_type_ids, image_grid_thw, video_grid_thw, attention_mask, spatial_merge_size
-        )
-    # This diagnostic keeps integer position construction on CPU to bypass the
-    # device-6 AICPU IndexPut failure in request conditioning before DiT.
-    args = tuple(
-        t.cpu() if t is not None else None
-        for t in (
-            input_ids,
-            mm_token_type_ids,
-            image_grid_thw,
-            video_grid_thw,
-            attention_mask,
-        )
-    )
-    position_ids, deltas = _get_rope_index_on_tensor_device(*args, spatial_merge_size)
-    return position_ids.to(input_ids.device), deltas.to(input_ids.device)
 
 
 # ---------------------------------------------------------------------------

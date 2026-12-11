@@ -3,15 +3,10 @@
 
 """Ulysses collectives and branch scheduling for row-sharded VDN attention."""
 
-import os
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-
-from vllm_omni.diffusion.attention.backends.vdnh3_laser_guard import prepare_during_output_guard
-from vllm_omni.diffusion.models.minimax_h3.k5_runtime.frame_reduce_arrivals import mark
-from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled as framework_enabled
 
 
 @dataclass
@@ -35,7 +30,6 @@ class RedistributedLinearInput:
 
 def _exchange(send: torch.Tensor, group: dist.ProcessGroup) -> PendingExchange:
     receive = torch.empty_like(send)
-    # Explicit counts select AllToAllV on HCCL. Each peer is one equal row shard.
     splits = [send.shape[1]] * send.shape[0]
     work = dist.all_to_all_single(receive.flatten(0, 1), send.flatten(0, 1), splits, splits, group, async_op=True)
     return PendingExchange(receive, send, work)
@@ -56,23 +50,11 @@ def start_qkv_exchange(qkv: torch.Tensor, heads: int, head_dim: int, group: dist
     size = dist.get_world_size(group)
     if heads % size:
         raise ValueError(f"Cannot split {heads} VDN heads across {size} Ulysses ranks")
-    if qkv.device.type == "npu" and framework_enabled("K5_TILED_QKV_PACK"):
-        from .vdn_exchange_pack import pack_qkv_exchange
-
-        send = pack_qkv_exchange(qkv, heads, head_dim, size)
-        if send is not None:
-            return _exchange(send, group)
     send = qkv.view(qkv.shape[0], 3, size, heads // size, head_dim).permute(2, 0, 1, 3, 4).contiguous()
     return _exchange(send, group)
 
 
 def start_gate_exchange(output_gate, beta, softmax_gate, group) -> PendingExchange:
-    if output_gate.device.type == "npu" and framework_enabled("K5_FUSED_GATE_PACK"):
-        from .vdn_exchange_pack import pack_gate_exchange
-
-        send = pack_gate_exchange(output_gate, beta, softmax_gate, dist.get_world_size(group))
-        if send is not None:
-            return _exchange(send, group)
     fields = [output_gate, beta.unsqueeze(-1)]
     if softmax_gate is not None:
         fields.append(softmax_gate.unsqueeze(-1))
@@ -120,11 +102,7 @@ def start_frame_mean(
             last_frame = first_frame + complete_frames
             stats[last_frame, :-1] = x[start - row_start : end - row_start].sum(0, dtype=torch.float32)
             stats[last_frame, -1] = tail_rows
-    from vllm_omni.diffusion.models.minimax_h3.k5_runtime.frame_reduce_arrivals import record_ready
-
-    record_ready(stats)
     work = dist.all_reduce(stats, group=group, async_op=True)
-    mark("allreduce_host_return")
     return stats, work
 
 
@@ -139,11 +117,10 @@ def linear_rows(window) -> slice:
     return slice(window.video_start + skip, window.video_end - skip)
 
 
-def run_attention(block, x, rope_table, window, group, *, npu_rope_planes=None, **packed):
+def run_attention(block, x, rope_table, window, group, **packed):
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
 
     rank, size = dist.get_rank(group), dist.get_world_size(group)
-    mark("attention_enter", device=True, sched=True)
     local_rows = x.shape[0]
     row_start = rank * local_rows
     heads, dim = block.num_heads, block.head_dim
@@ -155,19 +132,11 @@ def run_attention(block, x, rope_table, window, group, *, npu_rope_planes=None, 
     linear = vdn.linear_attention
     rows = linear_rows(window)
     has_linear = not window.full_cover and rows.stop > rows.start
-    overlap = os.environ.get("VDN_SP_SERIAL") != "1"
     if has_linear:
-        mark("frame_stats_enter", device=True)
         stats = start_frame_mean(x, row_start, rows, window.tokens_per_frame, group)
-        if not overlap:
-            stats[1].wait()
 
     qkv = block.qkv_proj(x)[0]
-    mark("qkv_exchange_enter")
     main = start_qkv_exchange(qkv, heads, dim, group)
-    mark("qkv_exchange_exit")
-    if not overlap:
-        main.wait()
     del qkv
 
     softmax_gate = vdn.softmax_gate(x) if vdn.softmax_gate is not None else None
@@ -175,14 +144,10 @@ def run_attention(block, x, rope_table, window, group, *, npu_rope_planes=None, 
         beta = torch.sigmoid(linear.beta_proj(x)[0])
         output_gate = linear.output_gate(x).view(local_rows, heads, dim)
         auxiliary = start_gate_exchange(output_gate, beta, softmax_gate, group)
-        if not overlap:
-            auxiliary.wait()
 
-    mark("qkv_wait_enter", device=True)
     received = main.wait().flatten(0, 1).flatten(1)
-    mark("qkv_wait_exit", device=True)
     raw = received.view(total_rows, 3, local_heads, dim)
-    reuse_qkv = rope_table is not None and x.device.type == "npu" and os.environ.get("K5_REUSE_SPLIT_QKV") == "1"
+    reuse_qkv = rope_table is not None and x.device.type == "npu"
     q_raw, k_raw, v = raw.unbind(1)
     if not reuse_qkv:
         q_raw, k_raw, v = (tensor.contiguous() for tensor in (q_raw, k_raw, v))
@@ -198,7 +163,6 @@ def run_attention(block, x, rope_table, window, group, *, npu_rope_planes=None, 
             num_heads=local_heads,
             num_kv_heads=local_heads,
             head_dim=dim,
-            npu_rope_planes=npu_rope_planes,
         )
         if reuse_qkv:
             if fallback_raw_q is None:
@@ -207,93 +171,33 @@ def run_attention(block, x, rope_table, window, group, *, npu_rope_planes=None, 
                 q_raw, k_raw, v = (tensor.contiguous() for tensor in (q_raw, k_raw, v))
     del main, received, raw
 
-    use_gate_view = framework_enabled("K5_STRIDED_LINEAR_GATE")
-    prepared = None
-
-    use_beta_view = framework_enabled("K5_AUX_BETA_VIEW")
-
-    def linear_beta(aux):
-        beta = aux[:, :, dim]
-        return beta if use_beta_view else beta.contiguous()
-
-    def linear_gate(aux):
-        gate = aux[rows, :, :dim]
-        if use_gate_view:
-            return gate
-        return gate.contiguous().view(-1, local_heads * dim)
-
-    def prepare_independent_linear_input() -> None:
-        nonlocal prepared
-        mark("laser_linear_prep_enter")
-        mark("aux_wait_enter", device=True)
-        aux = auxiliary.wait().flatten(0, 1)
-        mark("aux_wait_exit", device=True)
-        prepared = (
-            aux,
-            RedistributedLinearInput(
-                beta=linear_beta(aux),
-                output_gate=linear_gate(aux),
-                frame_mean=finish_frame_mean(stats),
-                head_start=rank * local_heads,
-            ),
-        )
-        mark("laser_linear_prep_exit")
-
-    if has_linear and overlap and os.environ.get("K5_LINEAR_PREP_WHILE_GUARD") == "1":
-        token = prepare_during_output_guard.set(prepare_independent_linear_input)
-        try:
-            softmax = block._run_packed_attention(q, k, v, vdn_window=window, **packed)
-        finally:
-            prepare_during_output_guard.reset(token)
-    else:
-        softmax = block._run_packed_attention(q, k, v, vdn_window=window, **packed)
+    softmax = block._run_packed_attention(q, k, v, vdn_window=window, **packed)
     if not has_linear:
         local_softmax = restore_heads(start_row_exchange(softmax, group))
         if softmax_gate is not None:
             local_softmax = local_softmax * softmax_gate.unsqueeze(-1).to(local_softmax.dtype)
         return block.out_proj(local_softmax.flatten(1))[0]
 
-    if prepared is None:
-        mark("aux_wait_enter", device=True)
-        aux = auxiliary.wait().flatten(0, 1)
-        mark("aux_wait_exit", device=True)
-    else:
-        aux, redistributed = prepared
+    aux = auxiliary.wait().flatten(0, 1)
     if softmax_gate is not None:
         softmax = softmax * aux[:, :, dim + 1 :].to(softmax.dtype)
-    mark("softmax_return_submit_enter")
     softmax_return = start_row_exchange(softmax, group)
-    mark("softmax_return_submit_exit")
-    if not overlap:
-        softmax_return.wait()
-    if prepared is None:
-        redistributed = RedistributedLinearInput(
-            beta=linear_beta(aux),
-            output_gate=linear_gate(aux),
-            frame_mean=finish_frame_mean(stats),
-            head_start=rank * local_heads,
-        )
-    mark("linear_frontend_enter", device=True, sched=True)
+    redistributed = RedistributedLinearInput(
+        beta=aux[:, :, dim].contiguous(),
+        output_gate=aux[rows, :, :dim],
+        frame_mean=finish_frame_mean(stats),
+        head_start=rank * local_heads,
+    )
     readout_rows, readout = linear(x, q_raw, k_raw, v, window, redistributed=redistributed)
-    mark("linear_frontend_exit", device=True, sched=True)
     linear_output = readout.new_zeros((total_rows, local_heads, dim))
     linear_output[readout_rows] = readout.unflatten(1, (local_heads, dim))
-    mark("linear_return_submit_enter", device=True)
     linear_return = start_row_exchange(linear_output, group)
-    mark("linear_return_submit_exit")
-    if not overlap:
-        linear_return.wait()
 
-    mark("softmax_return_wait_enter", device=True)
     projected = block.out_proj(restore_heads(softmax_return).flatten(1))[0]
-    mark("softmax_return_projected", device=True)
-    mark("linear_return_wait_enter", device=True)
     local_linear = restore_heads(linear_return).flatten(1)
-    mark("linear_return_wait_exit", device=True)
     local_begin = max(0, readout_rows.start - row_start)
     local_end = min(local_rows, readout_rows.stop - row_start)
     if local_begin < local_end:
         local = slice(local_begin, local_end)
         projected[local] += vdn.to_out_linear(local_linear[local])[0]
-    mark("attention_exit", device=True, sched=True)
     return projected

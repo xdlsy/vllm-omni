@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import os
 from contextlib import nullcontext
 from functools import cache
 from typing import Any
@@ -178,12 +177,6 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
     @classmethod
     def set_device(cls, device: torch.device) -> None:
         super().set_device(device)
-        if os.getenv("K5_ENABLE") == "1" and os.getenv("VDN_STRICT_FP32") == "1":
-            torch.npu.matmul.allow_hf32 = False
-            torch.npu.conv.allow_hf32 = False
-            if torch.npu.matmul.allow_hf32 or torch.npu.conv.allow_hf32:
-                raise RuntimeError("Unable to activate strict FP32 for the K5 worker")
-            logger.info("K5 strict FP32 enabled on device %s", device)
 
         # The model's dependencies resolve current_omni_platform, so importing
         # it in __init__ would re-enter platform initialization. Install the
@@ -419,8 +412,7 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
                 # mindiesd kernels: FLASH_ATTN directly, and RAINFUSION_ATTN
                 # via its dense FlashAttention fallback (used before
                 # start_step and on any layer without a sparsifiable video
-                # segment). VDNH3_ATTN initializes its selected provider separately.
-                # Other backends (e.g. TORCH_SDPA) never touch
+                # segment). Other backends (e.g. TORCH_SDPA) never touch
                 # mindiesd, so a broken optional install must not block them.
                 # CANN snapshots the custom-op registry at the first
                 # custom-op regInfo lookup in the process (e.g. a

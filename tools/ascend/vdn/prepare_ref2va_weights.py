@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Build the K5 fused BF16 and W8A8 checkpoint overlays on an allocated Ascend device."""
+"""Prepare fused BF16 and W8A8 overlays for MiniMax-H3 Ref2VA on Ascend."""
 
 import argparse
 import json
@@ -38,21 +38,25 @@ def fuse(transformer, config, adapter_dir, destination):
     return index
 
 
-def quantize(config, fused, destination, device):
+def quantize(transformer, config, fused, destination, device):
     import torch_npu
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.quantized_projection import W8A8_PROJECTIONS
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
 
-    weights = json.loads((fused / "model.safetensors.index.json").read_text())["weight_map"]
+    weights = {}
+    for root in (transformer, fused):
+        weight_map = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+        weights.update({name: root / filename for name, filename in weight_map.items()})
     index = {}
     for block in range(config["num_layers"]):
         tensors = {}
-        for proj in ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"):
+        for proj in W8A8_PROJECTIONS:
             module = f"blocks.{block}.{proj}"
             key = f"{module}.weight"
-            with safe_open(fused / weights[key], framework="pt", device="cpu") as source:
+            with safe_open(weights[key], framework="pt", device="cpu") as source:
                 weight = source.get_tensor(key).to(device)
             if proj == "attn.qkv_proj":
                 weight = _reorder_grouped_qkv_to_qkv(
@@ -85,19 +89,21 @@ def main():
     import torch_npu
 
     config = json.loads((args.transformer / "config.json").read_text())
-    output = args.output.resolve()
-    if output.exists():
+    output = args.output.absolute()
+    if output.exists() or output.is_symlink():
         parser.error(f"Output already exists: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     torch_npu.npu.set_device(args.device)
-    with torch.inference_mode(), TemporaryDirectory(prefix=".prepare-k5-", dir=output.parent) as tmp:
+    with torch.inference_mode(), TemporaryDirectory(prefix=".prepare-ref2va-", dir=output.parent) as tmp:
         stage = Path(tmp) / "weights"
         stage.mkdir()
         if args.stage == "fuse":
             index = fuse(args.transformer, config, args.adapter, stage)
         else:
-            index = quantize(config, args.fused, stage, f"npu:{args.device}")
+            index = quantize(args.transformer, config, args.fused, stage, f"npu:{args.device}")
         (stage / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}, indent=2))
+        if output.exists() or output.is_symlink():
+            parser.error(f"Output already exists: {output}")
         stage.rename(output)
 
 

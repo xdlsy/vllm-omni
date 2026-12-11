@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import hashlib
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -114,15 +112,6 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
 def test_vdn_invalid_provider_config(backend, provider, sparsity):
     with pytest.raises(ValueError, match="vdn_npu"):
         AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_sparsity=sparsity)
-
-
-def test_vdn_laser_variants_match_packaged_sources():
-    from vllm_omni.diffusion.attention.backends import vdnh3_npu
-
-    root = Path(vdnh3_npu.__file__).parent
-    for variant, digest in vdnh3_npu._LASER_VARIANT_SHA256.items():
-        source = (root / f"vdnh3_npu_rsi_{variant.lower()}.py").read_bytes()
-        assert hashlib.sha256(source.replace(b"\r\n", b"\n")).hexdigest() == digest, variant
 
 
 @pytest.mark.parametrize(

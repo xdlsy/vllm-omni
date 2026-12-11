@@ -42,7 +42,6 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
-from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled as framework_enabled
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
 
@@ -71,6 +70,8 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+
+    from .dit_replay import DiTReplay
 
 logger = init_logger(__name__)
 
@@ -769,6 +770,7 @@ class MiniMaxH3DiTModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
+    dit_replay: DiTReplay | None = None
 
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
@@ -910,9 +912,12 @@ class MiniMaxH3DiTModel(nn.Module):
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
         offload = resolve_offload(od_config)
-        file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
+        additional_config = getattr(od_config, "additional_config", None) or {}
+        file_backed = additional_config.get("minimax_h3_file_backed_offload")
+        vdn_offload = "minimax_h3_ascend_vdn_offload" in additional_config
         conflicting_offload = (
             file_backed is True
+            or vdn_offload
             or (offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT))
             or getattr(od_config.parallel_config, "use_hsdp", False)
         )
@@ -972,7 +977,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
-            max_bytes=256 * 1024**2 if enabled else 0, offload_weights=offload_adaln
+            max_bytes=256 * 1024**2 if enabled and not vdn_offload else 0, offload_weights=offload_adaln
         )
         self.od_config = od_config
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
@@ -1167,8 +1172,6 @@ class MiniMaxH3DiTModel(nn.Module):
     def _vdn_window(self, layout: VideoTokenLayout | None, *, text_len: int, num_requests: int) -> VDNLayout:
         if num_requests != 1 or layout is None or layout.used_len is None:
             raise ValueError("VDN-H3 attention needs one packed request with its video layout per forward")
-        # Reference videos can appear in multiple spans separated by audio and
-        # images. They are global context; only the final target is windowed.
         spans = layout.video_spans
         if not spans or spans[-1].role != "target" or any(span.role != "reference" for span in spans[:-1]):
             raise ValueError("VDN-H3 needs exactly one target video after its references")
@@ -1884,35 +1887,16 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            if getattr(self, "_k5_enabled", False):
-                from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
-
-                rsi_observe.prepare_adaln_cache(
-                    self.adaln_cache, t_emb, self, digest=adaln_step.digest if adaln_step is not None else None
-                )
-            else:
-                self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
+            self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
 
         if vdn_window is not None and hidden.shape[0] != seq_len:
             from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
-            # One table for all blocks. Each head owner needs the global row order.
             global_rope = block_rope.new_empty((seq_len, block_rope.shape[1]))
             torch.distributed.all_gather_into_tensor(
                 global_rope, block_rope.contiguous(), group=get_sp_group().ulysses_group
             )
             block_rope = global_rope
-
-        npu_rope_planes = None
-        if (
-            vdn_window is not None
-            and hidden.shape[0] != seq_len
-            and current_omni_platform.is_npu()
-            and framework_enabled("K5_SHARED_ROPE_PLANES")
-        ):
-            from vllm_omni.diffusion.layers.fused_qk_norm_rope import split_npu_rope_table
-
-            npu_rope_planes = split_npu_rope_table(block_rope)
 
         last_block = len(self.blocks) - 1
         handover = {}
@@ -1933,7 +1917,6 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_kv_compact=compact_reference,
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
-                **({"npu_rope_planes": npu_rope_planes} if npu_rope_planes is not None else {}),
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
             )

@@ -69,8 +69,8 @@ different step count, shift, or sampler are rejected.
 
 ## Ascend window attention
 
-The Ascend implementation uses BF16, one packed request per DiT forward,
-tensor parallelism, and a resident DiT. Use an Ascend runtime with
+The standard Ascend VDN path uses BF16, one packed request per DiT
+forward, tensor parallelism, and a resident DiT. Use an Ascend runtime with
 `torch_npu` and the VDN frontend from [FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
 with its matching 910B operator payload. Laser and Eagle also require
 MindIE-SD with the corresponding custom operators.
@@ -100,6 +100,9 @@ transformer as an experimental transfer. Reference images, videos and audio
 retain their native conditioning path. Only the target video is windowed.
 CPU regression tests exercise the window and provider contracts. Ascend
 generation quality and performance still require device validation.
+
+For experimental eight-device serving with SP8, W8A8 projections, and
+layerwise weight streaming, see [MiniMax-H3 Ref2VA on Ascend](../minimax_h3_ref2va_npu.md).
 
 ## Window layout
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Shared file-backed BF16 block transport; adapters own weight mappings."""
+"""Shared file-backed block transport; adapters own weight mappings."""
 
 from __future__ import annotations
 
@@ -17,9 +17,7 @@ from traceback import clear_frames
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.models.minimax_h3.k5_runtime.frame_reduce_arrivals import enter_layer, mark
-
-_CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8}
+from .offload_manifest import CHECKPOINT_DTYPES
 
 
 def bind_parameter(module: nn.Module, name: str, storage: torch.Tensor) -> nn.Parameter:
@@ -48,7 +46,7 @@ class FileBackedBlockOffloader:
 
         The manifest supplies model_path, shards, blocks and resident_tensors.
         Adapters validate source ranges and tensor layouts before construction.
-        Entries describe BF16 block weights or BF16/F32 resident state using
+        Entries describe block weights and resident state using
         runtime_name, shape, dtype, bytes and sources. CPU buffers already
         materialized by the adapter are retained for use between runs. Model
         parameters must be on meta; the original objects are reused on offload.
@@ -134,7 +132,7 @@ class FileBackedBlockOffloader:
         # Resident tensors can exceed one slot; reuse staging in bounded chunks.
         with self.copy_stream, memoryview(self.cpu_slots[0].view(torch.uint8).numpy()) as staging:
             for entry in self.resident:
-                storage = torch.empty(entry["shape"], dtype=_CHECKPOINT_DTYPES[entry["dtype"]], device=self.device)
+                storage = torch.empty(entry["shape"], dtype=CHECKPOINT_DTYPES[entry["dtype"]], device=self.device)
                 try:
                     row_bytes = math.prod(entry["shape"][1:]) * storage.element_size()
                     for source in entry["sources"]:
@@ -201,7 +199,7 @@ class FileBackedBlockOffloader:
         block = self.blocks[index]
         with memoryview(self.cpu_slots[slot].view(torch.uint8).numpy()) as staging:
             for entry in block["parameters"]:
-                row_bytes = math.prod(entry["shape"][1:]) * 2
+                row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
                 for source in entry["sources"]:
                     start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
                     self._read_into(source, staging[start : start + source["bytes"]])
@@ -220,9 +218,7 @@ class FileBackedBlockOffloader:
 
     def _submit(self, index: int) -> None:
         assert self.executor is not None
-        mark("lo_submit_enter", index=index)
         self.futures[index] = self.executor.submit(self._prefetch, index, self.compute_done[index % self.num_slots])
-        mark("lo_submit_exit", index=index)
 
     def _drain_prefetch(self) -> None:
         pending = list(self.futures.values())
@@ -248,32 +244,27 @@ class FileBackedBlockOffloader:
             self._drain_prefetch()
 
     def _block_tensor(self, entry: dict, slot: int) -> torch.Tensor:
-        """View a runtime tensor within a BF16 device slot."""
-        start = entry["buffer_offset"] // 2
-        return self.gpu_slots[slot][start : start + entry["bytes"] // 2].view(entry["shape"])
+        """View the entry in its checkpoint dtype within the shared byte storage."""
+        start = entry["buffer_offset"]
+        raw = self.gpu_slots[slot].view(torch.uint8)[start : start + entry["bytes"]]
+        return raw.view(CHECKPOINT_DTYPES[entry["dtype"]]).view(entry["shape"])
 
     @contextmanager
     def layer(self, index: int) -> Generator[nn.Module, None, None]:
-        enter_layer(index)
         ready = self.futures.pop(index).result()
-        mark("lo_future_done", index=index)
         stream = torch.accelerator.current_stream(self.device)
         stream.wait_event(ready)
-        mark("lo_weights_visible", device=True, index=index)
         slot = index % self.num_slots
         entries = self.blocks[index]["parameters"]
-        for entry in entries:
-            self._bind_tensor(entry, self._block_tensor(entry, slot))
         try:
-            mark("lo_bind_done", index=index)
+            for entry in entries:
+                self._bind_tensor(entry, self._block_tensor(entry, slot))
             yield self.layers[index]
         finally:
-            mark("block_compute_end", device=True, index=index, sched=True)
             done = torch.Event(device=self.device)
             done.record(stream)
             self.compute_done[slot] = done
             self._restore_offloaded_tensors(entries)
-            mark("lo_restore_done", index=index)
         if index + self.num_slots < len(self.blocks):
             self._submit(index + self.num_slots)
 

@@ -34,8 +34,8 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,6 +57,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
+from .ascend_vdn_config import AscendVDNOffloadConfig
 from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
 
 if TYPE_CHECKING:
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     from .minimax_h3_transformer import MiniMaxH3DiTModel
+    from .vdn_sp import RedistributedLinearInput
 
 logger = init_logger(__name__)
 
@@ -305,22 +307,33 @@ class VDNCheckpoint:
         parallel = od_config.parallel_config
         ulysses = int(getattr(parallel, "ulysses_degree", 1) or 1)
         pure_ulysses = all(int(getattr(parallel, name, 1) or 1) == 1 for name in ("ring_degree", "allgather_degree"))
-        k5_enabled = os.getenv("K5_ENABLE") == "1"
-        if k5_enabled:
+        additional = getattr(od_config, "additional_config", None) or {}
+        weight_streaming = AscendVDNOffloadConfig.from_additional_config(additional)
+        if weight_streaming is not None:
             tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
             if not (
                 partition == "ref2va" and current_omni_platform.is_npu() and pure_ulysses and ulysses == 8 and tp == 1
             ):
-                raise ValueError("K5_ENABLE requires Ascend Ref2VA with SP8 and TP1")
+                raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+            if (
+                not getattr(od_config, "enforce_eager", False)
+                or getattr(od_config, "step_execution", False)
+                or getattr(od_config, "streaming_output", False)
+            ):
+                raise ValueError("Ascend VDN weight streaming requires eager, non-streaming full-request execution")
         elif not pure_ulysses or ulysses != 1:
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
 
         resolved_offload = resolve_offload(od_config)
-        if k5_enabled and (
+        if weight_streaming is not None and (
             (resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT))
-            or (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
+            or additional.get("minimax_h3_file_backed_offload")
+            or getattr(parallel, "use_hsdp", False)
+            or getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled"
+            or getattr(od_config, "weight_transfer_config", None) is not None
+            or getattr(od_config, "weight_sharing", None) is not None
         ):
-            raise ValueError("K5 manages DiT weights and cannot be combined with another DiT offloader")
+            raise ValueError("Ascend VDN weight streaming cannot be combined with another DiT weight owner")
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
@@ -533,6 +546,22 @@ def _outside_window_state(
     return left + right
 
 
+@contextmanager
+def _strict_npu_vdn_precision() -> Iterator[None]:
+    """Scope the VDN FP32 solve's precision requirements to Ascend denoising."""
+    matmul, conv = torch.npu.matmul, torch.npu.conv
+    previous = matmul.allow_hf32, conv.allow_hf32
+    if not any(previous):
+        yield
+        return
+    try:
+        matmul.allow_hf32 = False
+        conv.allow_hf32 = False
+        yield
+    finally:
+        matmul.allow_hf32, conv.allow_hf32 = previous
+
+
 def _load_npu_vdn_frontend():
     try:
         from fla_npu.ops.vdn import vdn_forward_from_features
@@ -549,7 +578,6 @@ class VDNLinearBranch(nn.Module):
 
     def __init__(self, hidden: int, heads: int, head_dim: int, config: VDNConfig, *, prefix: str) -> None:
         super().__init__()
-        self._k5_enabled = os.getenv("K5_ENABLE") == "1"
         self._npu_frontend = None
         if current_omni_platform.is_npu():
             if config.bridge != "alpha" or head_dim != 128:
@@ -607,7 +635,7 @@ class VDNLinearBranch(nn.Module):
         v: torch.Tensor,
         window: VDNLayout,
         *,
-        redistributed=None,
+        redistributed: RedistributedLinearInput | None = None,
     ) -> tuple[slice, torch.Tensor] | None:
         """Readout of the video rows the branch covers: ``(rows, [rows, heads*d])``.
 
@@ -653,8 +681,7 @@ class VDNLinearBranch(nn.Module):
                 raise RuntimeError("VDN SP8 needs the Ascend frontend")
             frame_mean = redistributed.frame_mean
         if self._npu_frontend is not None:
-            # The Ascend frontend takes raw projections in token-major storage, with
-            # [frame, head, token, channel] views, and inclusive post-anchor bounds.
+
             def raw_frames(tokens: torch.Tensor) -> torch.Tensor:
                 return tokens[rows].contiguous().view(frames, per_frame, heads, head_dim).transpose(1, 2)
 
@@ -671,29 +698,6 @@ class VDNLinearBranch(nn.Module):
             )
             clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
             text_k, text_v, text_beta = text if text is not None else (None, None, None)
-            from vllm_omni.diffusion.models.minimax_h3.k5_runtime.rsi_observe import (
-                full_vdn_requested,
-                record_full_vdn,
-                select_vdn_compact,
-            )
-
-            native_shape = (
-                q.device.type == "npu"
-                and q.dtype == torch.bfloat16
-                and k.dtype == v.dtype == q.dtype
-                and (frames, heads, per_frame, head_dim) == (35, 7, 1008, 128)
-                and short_conv is not None
-                and set(short_conv) == {"k", "v"}
-                and all(s.shape == (896, 1, 5, 5) and t.shape == (896, 5) for s, t in short_conv.values())
-            )
-            compact = select_vdn_compact(self._npu_frontend, native_shape) if redistributed is None else native_shape
-            frontend = self._npu_frontend
-            full = full_vdn_requested() or redistributed is not None
-            require_native = full and compact
-            if compact and not full:
-                from .vdn_compact_frontend import vdn_forward_from_features
-
-                frontend = vdn_forward_from_features
             frontend_inputs = (
                 raw_frames(q),
                 raw_frames(k),
@@ -713,29 +717,9 @@ class VDNLinearBranch(nn.Module):
                 short_conv=short_conv,
                 frame_size=grid[1:],
             )
-            from vllm_omni.diffusion.models.minimax_h3.k5_runtime.same_service_control import enabled
-
-            if compact:
-                frontend_options["frame_tile"] = 64
-            readout = None
-            if getattr(self, "_k5_enabled", False) and enabled("K5_VDN_SHALLOW"):
-                from .vdn_shallow_dispatch import try_shallow
-
-                readout = try_shallow(
-                    self._npu_frontend,
-                    frontend_inputs,
-                    frontend_options,
-                    allow_temp=enabled("K5_VDN_SHALLOW_TEMP_SPEC"),
-                )
-            used_shallow = readout is not None
-            if readout is None:
-                readout = frontend(
-                    *frontend_inputs,
-                    **frontend_options,
-                    **({"require_native": True} if require_native else {}),
-                )
-            if full or used_shallow:
-                record_full_vdn()
+            precision = _strict_npu_vdn_precision() if q.device.type == "npu" else nullcontext()
+            with precision:
+                readout = self._npu_frontend(*frontend_inputs, **frontend_options)
         else:
             state = self._state(
                 by_frame(self._features("k", k[rows], grid)),
@@ -747,13 +731,6 @@ class VDNLinearBranch(nn.Module):
             )
             readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)
         output_gate = self.output_gate(x[rows]) if redistributed is None else redistributed.output_gate
-        if getattr(self, "_k5_enabled", False):
-            from . import vdn_readout_fused as rsi_readout
-
-            if rsi_readout._ENABLED or redistributed is not None:
-                fused = rsi_readout.fused_readout(readout, output_gate, self.norm.weight, q.dtype)
-                if fused is not None:
-                    return rows, fused
         readout = readout.float()
         readout = readout * torch.rsqrt(readout.pow(2).mean(-1, keepdim=True) + 1e-6) * self.norm.weight.float()
         gate = output_gate.float().reshape(frames, per_frame, heads, head_dim)

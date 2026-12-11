@@ -4,7 +4,7 @@
 
 import logging
 import math
-import os
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -13,12 +13,12 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout, window_plan, windowed_attention
 from vllm_omni.diffusion.attention.ops.rainfusion_hybrid import _pool
-from vllm_omni.diffusion.models.minimax_h3.k5_runtime import rsi_observe
 
 logger = init_logger(__name__)
 _LASER_ALIGNMENT = 256
 _LASER_FULL_LENGTH = 2**31 - 1
 _LASER_MAX_RETRIES = 4
+_LASER_JOINT_BANK_MIN_BYTES = 16 * 2**20
 _EAGLE_BLOCK_SIZE = 128
 
 
@@ -46,69 +46,125 @@ def prepare_vdn_npu_provider(provider: str) -> None:
         raise ImportError(f"VDNH3_ATTN provider {provider!r} requires MindIE-SD operator {operator}")
 
 
+@lru_cache(maxsize=16)
+def _padded_laser_plan(
+    window: VDNLayout, device: torch.device
+) -> tuple[tuple[int, int, torch.Tensor | None, int], ...]:
+    groups = []
+    for start, stop, indices in window_plan(window, device):
+        rows = window.used if indices is None else indices.numel()
+        padding = -rows % _LASER_ALIGNMENT
+        if indices is not None and padding:
+            indices = F.pad(indices, (0, padding), value=window.used)
+        groups.append((start, stop, indices, padding))
+    return tuple(groups)
+
+
 def _laser_window(query, key, value, window, scale, input_scale):
     if query.shape[-1] != 128:
         raise ValueError("VDN Laser requires head dimension 128")
     if not math.isfinite(input_scale) or input_scale < 1:
         raise ValueError("VDN Laser requires a finite input scale >= 1")
+    kernels = None
     if query.device.type == "npu":
         from mindiesd.utils.get_platform import is_a5_device
 
         if is_a5_device():
             raise ValueError("VDN Laser is unavailable on Ascend A5. Select the flash_attn provider.")
-    if os.getenv("K5_ENABLE") == "1":
-        rsi_observe.capture_laser_inputs(query, key, value, window, scale, input_scale)
+        from . import vdnh3_laser_kernels
+
+        kernels = vdnh3_laser_kernels
     laser_attention = _mindie_ops().laser_attention
 
-    # Reuse the forward-local BNSD K/V bank across query groups. Keep FP16
-    # headroom for the kernel output, even for a V larger than the FP16 range.
     used_value = value[:, : window.used]
     peak = used_value.abs().amax().item()
     if not math.isfinite(peak):
         raise FloatingPointError("VDN Laser received non-finite V in the valid prefix")
-    v_scale = max(input_scale, 2.0 ** math.ceil(math.log2(max(peak / 32768, 1.0))))
-    key_bank = (key[:, : window.used] / input_scale).transpose(1, 2).contiguous()
-    value_bank = (used_value / v_scale).transpose(1, 2).to(torch.float16).contiguous()
-    out = torch.zeros_like(query)
+    value_scale = max(input_scale, 2.0 ** math.ceil(math.log2(max(peak / 32768, 1.0))))
 
-    for start, stop, indices in window_plan(window, query.device):
-        q = (query[:, start:stop] / input_scale).transpose(1, 2)
-        k = key_bank if indices is None else key_bank.index_select(2, indices)
-        v = value_bank if indices is None else value_bank.index_select(2, indices)
-        q_pad = (-q.shape[2]) % _LASER_ALIGNMENT
-        kv_pad = (-k.shape[2]) % _LASER_ALIGNMENT
-        q = F.pad(q, (0, 0, 0, q_pad)).contiguous()
-        k = F.pad(k, (0, 0, 0, kv_pad)).contiguous()
-        v = F.pad(v, (0, 0, 0, kv_pad)).contiguous()
-        for attempt in range(_LASER_MAX_RETRIES + 1):
-            q_scale = 2**attempt
-            score_scale = scale * input_scale**2 * q_scale
-            # The vector kernel converts its score multiplier to FP16.
-            if not 0 < score_scale <= torch.finfo(torch.float16).max:
-                raise FloatingPointError(f"VDN Laser score scale exceeds the FP16 range for Q rows [{start}, {stop})")
-            _, result = laser_attention(
-                q if attempt == 0 else q / q_scale,
-                k,
-                v,
-                scale_value=score_scale,
-                head_num=q.shape[1],
-                input_layout="BNSD",
-                pre_tokens=kv_pad or _LASER_FULL_LENGTH,
-            )
-            restored = (result[:, :, : stop - start].float() * v_scale).to(query.dtype)
-            if torch.isfinite(restored).all().item():
-                out[:, start:stop] = restored.transpose(1, 2)
+    plan = _padded_laser_plan(window, query.device)
+    dense_padding = -window.used % _LASER_ALIGNMENT
+    bank_padding = dense_padding
+    if not dense_padding and any(indices is not None and padding for _, _, indices, padding in plan):
+        bank_padding = _LASER_ALIGNMENT
+    bank_bytes = used_value.numel() * used_value.element_size()
+    packed = None
+    if kernels is not None and bank_bytes >= _LASER_JOINT_BANK_MIN_BYTES:
+        packed = kernels.pack_key_value(key, value, window.used, window.used + bank_padding, input_scale, value_scale)
+    if packed is None:
+        key_bank = (key[:, : window.used] / input_scale).transpose(1, 2)
+        value_bank = (used_value / value_scale).transpose(1, 2).to(torch.float16)
+        key_bank = F.pad(key_bank, (0, 0, 0, bank_padding)).contiguous()
+        value_bank = F.pad(value_bank, (0, 0, 0, bank_padding)).contiguous()
+    else:
+        key_bank, value_bank = kernels.split_key_value(packed)
+
+    dense_key, dense_value = key_bank, value_bank
+    if bank_padding != dense_padding and any(indices is None for _, _, indices, _ in plan):
+        dense_rows = window.used + dense_padding
+        dense_key = key_bank[:, :, :dense_rows].contiguous()
+        dense_value = value_bank[:, :, :dense_rows].contiguous()
+
+    output = torch.zeros_like(query, memory_format=torch.contiguous_format)
+    base_score_scale = scale * input_scale * input_scale
+
+    def run_group(start, stop, indices, kv_padding, attempt):
+        query_scale = 2**attempt
+        score_scale = base_score_scale * query_scale
+        if not 0 < score_scale <= torch.finfo(torch.float16).max:
+            raise FloatingPointError(f"VDN Laser score scale exceeds the FP16 range for Q rows [{start}, {stop})")
+
+        if indices is None:
+            key_slice, value_slice = dense_key, dense_value
+        elif packed is not None:
+            key_slice, value_slice = kernels.split_key_value(packed.index_select(2, indices))
+        else:
+            key_slice, value_slice = key_bank.index_select(2, indices), value_bank.index_select(2, indices)
+
+        query_padding = (start - stop) % _LASER_ALIGNMENT
+        query_slice = None
+        if kernels is not None:
+            query_slice = kernels.pack_query(query, start, stop, stop - start + query_padding, input_scale)
+        if query_slice is None:
+            query_slice = (query[:, start:stop] / input_scale).transpose(1, 2)
+            query_slice = F.pad(query_slice, (0, 0, 0, query_padding)).contiguous()
+        if attempt:
+            query_slice = query_slice / query_scale
+        _, result = laser_attention(
+            query_slice,
+            key_slice,
+            value_slice,
+            scale_value=score_scale,
+            head_num=query_slice.shape[1],
+            input_layout="BNSD",
+            pre_tokens=kv_padding or _LASER_FULL_LENGTH,
+        )
+        if kernels is None or not kernels.restore_output(result, output, start, stop, value_scale):
+            restored = (result[:, :, : stop - start].float() * value_scale).to(query.dtype)
+            output[:, start:stop] = restored.transpose(1, 2)
+
+    for group in plan:
+        run_group(*group, attempt=0)
+    if torch.isfinite(output).all().item():
+        return output
+
+    for group in plan:
+        start, stop, _, _ = group
+        if torch.isfinite(output[:, start:stop]).all().item():
+            continue
+        for attempt in range(1, _LASER_MAX_RETRIES + 1):
+            run_group(*group, attempt=attempt)
+            if torch.isfinite(output[:, start:stop]).all().item():
                 break
         else:
             raise FloatingPointError(f"VDN Laser produced non-finite output for Q rows [{start}, {stop})")
-    return out
+    return output
 
 
 def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
     block = _EAGLE_BLOCK_SIZE
     q_blocks, kv_blocks = math.ceil(query.shape[1] / block), math.ceil(key.shape[1] / block)
     if not sparsity or key_rows is None:
-        # Dense query groups include global rows, row anchors and full cover.
         return torch.ones((1, query.shape[2], q_blocks, kv_blocks), dtype=torch.int8, device=query.device)
 
     q_pool, k_pool = _pool(query, block), _pool(key, block)
@@ -117,16 +173,12 @@ def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
     threshold = scores.topk(keep, dim=-1).values[..., -1:]
     selected = scores >= threshold
 
-    # A boundary block can contain protected and ordinary rows. Protect the
-    # whole block here, after the VDN plan has removed every illegal key.
     protected = (key_rows < window.video_start) | (key_rows >= window.video_end)
     for frame in window.dense_column_frames:
         left, right = window.frame_rows(frame)
         protected |= (key_rows >= left) & (key_rows < right)
     protected_cols = F.pad(protected, (0, (-len(key_rows)) % block)).view(kv_blocks, block).any(dim=-1)
 
-    # Protect keys from each query block's own frames. The original rows in
-    # the local window are contiguous and known to the shared window plan.
     q_first = start + torch.arange(0, query.shape[1], block, device=query.device)
     q_last = (q_first + block - 1).clamp(max=start + query.shape[1] - 1)
     frame_size = window.tokens_per_frame
@@ -214,35 +266,3 @@ def vdn_window_attention_npu(
     if provider == "eagle_bsa":
         return _eagle_window(query, key, value, window, softmax_scale, sparsity)
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")
-
-
-_BASELINE_LASER_WINDOW = _laser_window
-_LASER_REQUEST_PROVIDERS = {"BASE": _BASELINE_LASER_WINDOW}
-_LASER_VARIANT_SHA256 = {
-    "TILEQ": "851f7d8f87355176079c520ee1783438dba634012a336e1e6e7acab10f82cddc",
-    "TILE": "f94829c3a104fa161e510240f8425991048488c3341bb8694183d5557f1ca367",
-    "BOTH": "2d04171e42886181742bac98a5c2c58aec867fbcd1ae89ac24e2a7bc582f52ad",
-    "P0": "d378a97929fa8b9b6f755b4d47952e2dc5fdf9aee0dbcd935ff134dfabb11eda",
-    "P02": "432eb79d9a4657f0661d9025482f5d13d677e0b9a998b10816d5ad5e77ac4abc",
-}
-
-
-def select_laser_for_request(variant):
-    import hashlib
-    import importlib.util
-    from pathlib import Path
-
-    global _laser_window
-    if variant not in _LASER_REQUEST_PROVIDERS:
-        expected = _LASER_VARIANT_SHA256[variant]
-        name = f"_rsi_{variant.lower()}"
-        path = Path(__file__).with_name(f"vdnh3_npu{name}.py")
-        if hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != expected:
-            raise ImportError(f"VDN Laser variant {variant!r} does not match its source checksum")
-        spec = importlib.util.spec_from_file_location(f"{__package__}.{name}", path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load VDN Laser variant {variant!r} from {path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _LASER_REQUEST_PROVIDERS[variant] = module._laser_window
-    _laser_window = _LASER_REQUEST_PROVIDERS[variant]

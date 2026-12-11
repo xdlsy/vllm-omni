@@ -84,10 +84,7 @@ def test_exact_window_with_global_audio_ref_and_mixed_tail_blocks(monkeypatch, p
 
 
 @pytest.mark.cpu
-def test_eagle_rfv3_protects_globals_anchor_and_local_keys_and_prunes(monkeypatch):
-    # Each frame and both global segments occupy one aligned block. At frame 4
-    # the highest-scoring block is frame 6; the remaining kept blocks have
-    # structural protection even though their scores are lower.
+def test_eagle_prunes_unprotected_keys(monkeypatch):
     block = 128
     window = VDNLayout(11 * block, 7, block, 9, 1, block, 0, 2, "both")
     q = torch.ones(1, window.used, 1, 128, dtype=torch.bfloat16)
@@ -102,9 +99,7 @@ def test_eagle_rfv3_protects_globals_anchor_and_local_keys_and_prunes(monkeypatc
 
     monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=capture))
     actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, sparsity=0.9)
-    # First and last global+anchor query groups, then frames 1..7.
     assert masks[0].all() and masks[1].all()
-    # Frame 4 sees [prefix, frame 0, 2, 3, 4, 5, 6, 8, suffix].
     assert masks[5].flatten().tolist() == [1, 1, 0, 0, 1, 0, 1, 1, 1]
     keep = torch.zeros(window.used, dtype=torch.bool)
     for index in (0, 1, 5, 7, 9, 10):
@@ -192,3 +187,29 @@ def test_laser_does_not_reuse_values_across_forwards(monkeypatch):
 
     with pytest.raises(FloatingPointError, match="Laser"):
         vdnh3_npu.vdn_window_attention_npu(q, q, v.fill_(float("inf")), window, provider="laser", softmax_scale=0.125)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("used", [17, 256])
+def test_laser_reuses_aligned_dense_keys_and_excludes_padding(monkeypatch, used):
+    window = VDNLayout(used, 2, 3, 3, 1, 4, 1, 0, "none")
+    generator = torch.Generator().manual_seed(7)
+    query, key, value = [
+        torch.randn(1, 2, used + 1, 128, generator=generator).bfloat16().transpose(1, 2) for _ in range(3)
+    ]
+    key[:, used:] = value[:, used:] = float("nan")
+    banks = []
+
+    def capture(query, key, value, **kwargs):
+        banks.append((key, value))
+        padding = kwargs["pre_tokens"]
+        if padding != 2**31 - 1:
+            assert not key[:, :, -padding:].count_nonzero()
+            assert not value[:, :, -padding:].count_nonzero()
+        return _laser(query, key, value, **kwargs)
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=capture))
+    actual = vdnh3_npu.vdn_window_attention_npu(query, key, value, window, provider="laser", softmax_scale=0.125)
+    torch.testing.assert_close(actual, _reference(query, key, value, window, 0.125), rtol=0.01, atol=0.0078125)
+    assert len(banks) == 5
+    assert all(first.data_ptr() == second.data_ptr() for first, second in zip(banks[0], banks[1], strict=True))
