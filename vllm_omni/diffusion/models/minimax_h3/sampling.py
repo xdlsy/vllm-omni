@@ -257,7 +257,13 @@ class MiniMaxH3ModelBatch:
             reference_kv_state = kwargs.get("reference_kv_state")
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
-            video, audio = models[0].transformer(**kwargs)
+            replay = getattr(transformer, "dit_replay", None)
+            if replay is None:
+                video, audio = transformer(**kwargs)
+            else:
+                if len(models) != 1:
+                    raise ValueError("DiT replay requires one Ref2VA request per forward")
+                video, audio = replay.run(transformer, step_index=evaluations[0].state.step_index, **kwargs)
             if scheduled:
                 record_attention_schedule_step(*(model.attention_schedule_trace for model in models))
             if reference_kv_state is not None:

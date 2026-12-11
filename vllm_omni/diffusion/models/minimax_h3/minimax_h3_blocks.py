@@ -29,6 +29,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size, get_sp_group
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -328,6 +329,8 @@ class MiniMaxH3Attention(nn.Module):
             prefix=f"{self._prefix}.vdn",
         )
         self.attention.add_schedule_candidate_check(_vdn_requires_vdnh3_candidate)
+        if get_sequence_parallel_world_size() > 1:
+            self.attention.skip_sequence_parallel = True
 
     def _apply_rope(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
         """Rotate the first rot_dim head dims; pass the rest through.
@@ -546,6 +549,29 @@ class MiniMaxH3Attention(nn.Module):
         all-to-all restores the row shard before the output projection.
         """
         total = x.shape[0]
+        if self.vdn is not None and get_sequence_parallel_world_size() > 1:
+            from .vdn_sp import run_attention
+
+            if (
+                vdn_window is None
+                or num_requests != 1
+                or reference_kv_state is not None
+                or reference_isolation is not None
+            ):
+                raise ValueError("VDN SP8 requires one complete VDN window without reference KV shortcuts")
+            group = get_sp_group().ulysses_group
+            return run_attention(
+                self,
+                x,
+                rope_table,
+                vdn_window,
+                group,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total,
+                num_requests=num_requests,
+                video_layout=video_layout,
+            )
         if reference_kv_compact:
             if reference_kv_state is None or reference_kv_layer_index is None:
                 raise RuntimeError("compacted reference KV requires state and layer index")

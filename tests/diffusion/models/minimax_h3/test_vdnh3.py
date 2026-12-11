@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -238,6 +240,152 @@ def test_vdn_checkpoint_detection(tmp_path):
     _write_artifact(tmp_path / "undistilled", turbo_num_steps=None)
     with pytest.raises(ValueError, match="8-step DMD"):
         VDNCheckpoint.from_path(tmp_path / "undistilled", head_dim=4)
+
+
+def _serving_config(task_type, **overrides):
+    options = dict(task_type=task_type, diffusion_attention_backend="VDNH3_ATTN", parallel_config=SimpleNamespace())
+    return SimpleNamespace(**(options | overrides))
+
+
+@pytest.mark.parametrize(
+    ("partition", "allowed", "rejected"),
+    [("fl2va", ("t2va", "fl2va"), "ref2va"), ("ref2va", ("ref2va",), "fl2va")],
+)
+def test_vdn_binds_requests_to_loaded_partition(tmp_path, partition, allowed, rejected):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    ckpt.check_serving_contract(partition=partition, od_config=_serving_config(partition))
+    sampling = OmniDiffusionSamplingParams(num_inference_steps=8)
+    for task in allowed:
+        ckpt.check_request(sampling, task)
+    with pytest.raises(OmniClientError, match="serves"):
+        ckpt.check_request(sampling, rejected)
+    with pytest.raises(OmniClientError, match="8-step"):
+        ckpt.check_request(OmniDiffusionSamplingParams(num_inference_steps=7), allowed[0])
+
+
+@pytest.mark.parametrize(
+    ("partition", "task_type", "overrides", "error"),
+    [
+        ("combined", "combined", {}, "single"),
+        ("ref2va", None, {}, "--task-type ref2va"),
+        ("ref2va", "ref2va", {"kv_offload_config": {"mode": "on"}}, "reference"),
+        ("ref2va", "ref2va", {"kv_isolate": True}, "reference"),
+        ("ref2va", "ref2va", {"step_execution": True, "max_num_seqs": 2}, "single"),
+        ("ref2va", "ref2va", {"quantization_config": "fp8"}, "BF16"),
+        ("ref2va", "ref2va", {"enable_cpu_offload": True}, "resident"),
+        ("ref2va", "ref2va", {"parallel_config": SimpleNamespace(allgather_degree=2)}, "sequence parallelism"),
+    ],
+)
+def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides, error):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    with pytest.raises(ValueError, match=error):
+        ckpt.check_serving_contract(partition=partition, od_config=_serving_config(task_type, **overrides))
+
+
+def _ascend_weight_streaming_config(root, partition="ref2va", *, additional=None, parallel_config=None, **overrides):
+    return _serving_config(
+        partition,
+        parallel_config=parallel_config or SimpleNamespace(ulysses_degree=8),
+        enforce_eager=True,
+        additional_config={
+            "minimax_h3_ascend_vdn_offload": {
+                "fused_weights_dir": str(root / "fused"),
+                "w8a8_weights_dir": str(root / "int8"),
+            },
+            **(additional or {}),
+        },
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_npu", "partition", "ulysses", "tp"),
+    [(False, "ref2va", 8, 1), (True, "fl2va", 8, 1), (True, "ref2va", 1, 1), (True, "ref2va", 8, 2)],
+)
+def test_vdn_weight_streaming_requires_ascend_ref2va_sp8_tp1(tmp_path, monkeypatch, is_npu, partition, ulysses, tp):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: is_npu)
+    config = _ascend_weight_streaming_config(
+        tmp_path, partition, parallel_config=SimpleNamespace(ulysses_degree=ulysses, tensor_parallel_size=tp)
+    )
+
+    with pytest.raises(ValueError, match="requires native Ref2VA with SP8 and DiT TP1"):
+        ckpt.check_serving_contract(partition=partition, od_config=config)
+
+
+@pytest.mark.parametrize(
+    "transport",
+    [{"ulysses_mode": "advanced_uaa"}, {"ulysses_a2a_backend": "copy_engine"}, {"ulysses_overlap_chunks": 2}],
+)
+def test_vdn_weight_streaming_requires_strict_unchunked_ulysses(tmp_path, monkeypatch, transport):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    config = _ascend_weight_streaming_config(tmp_path, parallel_config=SimpleNamespace(ulysses_degree=8, **transport))
+
+    with pytest.raises(ValueError, match="strict Ulysses with unchunked HCCL"):
+        ckpt.check_serving_contract(partition="ref2va", od_config=config)
+
+
+@pytest.mark.parametrize(
+    ("additional", "overrides", "error"),
+    [
+        ({}, {}, None),
+        ({}, {"enable_cpu_offload": True}, "another DiT weight owner"),
+        ({"minimax_h3_file_backed_offload": True}, {}, "another DiT weight owner"),
+        ({}, {"step_execution": True}, "full-request execution"),
+        ({}, {"streaming_output": True}, "full-request execution"),
+    ],
+)
+def test_vdn_weight_streaming_validates_execution_and_ownership(tmp_path, monkeypatch, additional, overrides, error):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    config = _ascend_weight_streaming_config(tmp_path, additional=additional, **overrides)
+    if error is None:
+        ckpt.check_serving_contract(partition="ref2va", od_config=config)
+    else:
+        with pytest.raises(ValueError, match=error):
+            ckpt.check_serving_contract(partition="ref2va", od_config=config)
+
+
+def test_vdn_uses_only_target_video_from_mixed_native_packing():
+    from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+    from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
+
+    packed = minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=3,
+        latent_t=21,
+        latent_h=2,
+        latent_w=4,
+        audio_t=4,
+        ref_blocks=[
+            {"kind": "image", "latent_h": 4, "latent_w": 2},
+            {"kind": "video_audio", "ref_audio_t": 1, "latent_t": 2, "latent_h": 2, "latent_w": 2},
+            {"kind": "audio", "ref_audio_t": 2},
+            {"kind": "video", "ref_audio_t": 0, "latent_t": 2, "latent_h": 2, "latent_w": 2},
+        ],
+    )
+    branch = MiniMaxH3DenoiseBranch(
+        packed=packed, text_embeddings=torch.zeros(3, 4), token_tags=packed["token_tags"], device=torch.device("cpu")
+    )
+    layout = branch.static_kwargs["video_token_layout"]
+    assert [span.role for span in layout.video_spans] == ["reference", "reference", "target"]
+    model = SimpleNamespace(vdn_config=VDNConfig.from_transform(TRANSFORM["config"], head_dim=4))
+    window = MiniMaxH3DiTModel._vdn_window(model, layout, text_len=3, num_requests=1)
+    assert (window.text_len, window.video_start, window.video_end) == (3, 23, 65)
+    assert not window.full_cover
+    torch.testing.assert_close(branch.video_target_pos_dev, torch.arange(23, 65))
+    assert branch.video_cond_pos_dev.max().item() < window.video_start
+    assert branch.audio_pos_dev.max().item() < window.video_start
+
+    duplicate = replace(layout, video_spans=(*layout.video_spans, layout.video_spans[-1]))
+    with pytest.raises(ValueError, match="target"):
+        MiniMaxH3DiTModel._vdn_window(model, duplicate, text_len=3, num_requests=1)
 
 
 def test_vdn_checkpoint_dir_resolution(tmp_path, monkeypatch):
