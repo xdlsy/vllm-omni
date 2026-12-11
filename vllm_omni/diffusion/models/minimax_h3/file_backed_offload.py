@@ -189,6 +189,13 @@ class FileBackedBlockOffloader:
             self.deactivate()
             raise
 
+    def _stage_block(self, block: dict, staging: memoryview) -> None:
+        for entry in block["parameters"]:
+            row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
+            for source in entry["sources"]:
+                start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
+                self._read_into(source, staging[start : start + source["bytes"]])
+
     @torch.inference_mode()
     def _prefetch(self, index: int, compute_done: torch.Event | None) -> torch.Event:
         assert self.copy_stream is not None
@@ -198,11 +205,7 @@ class FileBackedBlockOffloader:
             h2d_done.synchronize()
         block = self.blocks[index]
         with memoryview(self.cpu_slots[slot].view(torch.uint8).numpy()) as staging:
-            for entry in block["parameters"]:
-                row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
-                for source in entry["sources"]:
-                    start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
-                    self._read_into(source, staging[start : start + source["bytes"]])
+            self._stage_block(block, staging)
         ready = torch.Event(device=self.device)
         with self.copy_stream:
             if compute_done is not None:

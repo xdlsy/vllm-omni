@@ -85,3 +85,59 @@ def test_file_backed_hooks_unwind_on_failed_block():
 
     assert model(1) == 2
     assert not active
+
+
+def test_ascend_parallel_checkpoint_reads_handle_short_reads(tmp_path, monkeypatch):
+    import os
+    from threading import get_ident
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _AscendVDNWeightOffloader
+
+    if not hasattr(os, "preadv"):
+        pytest.skip("Positional reads require os.preadv")
+    model = nn.Module()
+    model.arch = SimpleNamespace()
+    model.blocks = nn.ModuleList([nn.Module()])
+    block = model.blocks[0]
+    block.adaln_proj = nn.Module()
+    block.adaln_proj.linear = nn.Linear(3, 2, bias=False, device="meta", dtype=torch.bfloat16)
+    block.register_buffer("scale", torch.empty(4, dtype=torch.int8, device="meta"))
+    shard = "test.safetensors"
+    (tmp_path / shard).write_bytes(b"abcdefghijkl----WXYZ")
+    entries = [
+        make_tensor_entry(
+            "blocks.0.adaln_proj.linear.weight",
+            block.adaln_proj.linear.weight,
+            [dict(shape=[2, 3], dtype="BF16", bytes=12, shard=shard, file_offset=0, source_name="weight")],
+        ),
+        make_tensor_entry(
+            "blocks.0.scale",
+            block.scale,
+            [dict(shape=[4], dtype="I8", bytes=4, shard=shard, file_offset=16, source_name="scale")],
+            buffer=True,
+        ),
+    ]
+    entries[0]["buffer_offset"] = 0
+    entries[1]["buffer_offset"] = 12
+    layer = dict(bytes=16, parameters=entries)
+    manifest = dict(blocks=[layer], model_path=tmp_path, resident_tensors=[])
+    offloader = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    original = os.preadv
+    reader_threads = set()
+
+    def read_two_bytes(fd, buffers, offset):
+        reader_threads.add(get_ident())
+        with buffers[0][:2] as view:
+            return original(fd, [view], offset)
+
+    monkeypatch.setattr(os, "preadv", read_two_bytes)
+    output = bytearray(16)
+    try:
+        with memoryview(output) as staging:
+            offloader._stage_block(layer, staging)
+        assert output == b"abcdefghijklWXYZ"
+        assert offloader.stats["bytes_read"] == len(output)
+        assert len(reader_threads) == 2
+    finally:
+        offloader.deactivate()

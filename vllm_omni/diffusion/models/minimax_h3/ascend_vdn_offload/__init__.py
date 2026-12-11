@@ -4,8 +4,13 @@
 
 from __future__ import annotations
 
+import math
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
+from io import FileIO
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -15,6 +20,7 @@ from torch import nn
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 
 from ..file_backed_offload import FileBackedBlockOffloader
+from ..offload_manifest import CHECKPOINT_DTYPES
 from .checkpoint import build_weight_manifest
 from .quantized_projection import W8A8_PROJECTIONS, AscendW8A8Projection
 
@@ -52,6 +58,66 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
     def __init__(self, model: MiniMaxH3DiTModel, manifest: dict, device: torch.device, *, num_slots: int) -> None:
         super().__init__(model, model.blocks, manifest, device, num_slots=num_slots)
         self.arch = model.arch
+        self._read_executor: ThreadPoolExecutor | None = None
+
+    @staticmethod
+    def _pread_spans(spans: list[tuple[int, dict, int]], staging: memoryview) -> int:
+        total = 0
+        for fd, source, start in spans:
+            length = source["bytes"]
+            read = 0
+            while read < length:
+                with staging[start + read : start + length] as target:
+                    count = os.preadv(fd, [target], source["file_offset"] + read)
+                if not count:
+                    raise EOFError(f"Checkpoint ended while reading {source['source_name']}")
+                read += count
+            total += read
+        return total
+
+    def _stage_block(self, block: dict, staging: memoryview) -> None:
+        if not hasattr(os, "preadv"):
+            super()._stage_block(block, staging)
+            return
+
+        adaln_spans, other_spans = [], []
+        for entry in block["parameters"]:
+            spans = adaln_spans if entry["runtime_name"].endswith(".adaln_proj.linear.weight") else other_spans
+            row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
+            for source in entry["sources"]:
+                shard = source["shard"]
+                if shard not in self.handles:
+                    self.handles[shard] = FileIO(self.root / shard, "rb")
+                start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
+                spans.append((self.handles[shard].fileno(), source, start))
+
+        if not adaln_spans or not other_spans:
+            super()._stage_block(block, staging)
+            return
+
+        if self._read_executor is None:
+            self._read_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="adaln-read")
+
+        # The manifest gives each parameter its own byte range. Positional reads
+        # let both threads fill their ranges with the same open file descriptors.
+        started = time.perf_counter()
+        adaln = self._read_executor.submit(self._pread_spans, adaln_spans, staging)
+        try:
+            other_bytes = self._pread_spans(other_spans, staging)
+        finally:
+            # Join even after a failed read so no worker retains the staging view.
+            adaln_bytes = adaln.result()
+        self.stats["bytes_read"] += other_bytes + adaln_bytes
+        self.stats["read_seconds"] += time.perf_counter() - started
+
+    def deactivate(self) -> None:
+        try:
+            # Drain the primary prefetch worker before closing its read pool.
+            super().deactivate()
+        finally:
+            if self._read_executor is not None:
+                self._read_executor.shutdown(wait=True, cancel_futures=True)
+                self._read_executor = None
 
     def _convert_weight_layout(self, entry: dict, storage: torch.Tensor) -> None:
         if entry["runtime_name"].endswith(".attn.qkv_proj.weight"):
