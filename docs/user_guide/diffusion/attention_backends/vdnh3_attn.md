@@ -71,9 +71,8 @@ different step count, shift, or sampler are rejected.
 
 On Ascend 910B, use BF16, a resident DiT, and one packed request per DiT
 forward. The window softmax uses native `torch_npu.npu_fusion_attention`.
-The Video DeltaNet branch requires the frontend from
-[FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
-and its matching operator payload.
+The Video DeltaNet branch uses the existing PyTorch operations and
+calls `torch.inverse` for the batched FP32 matrix inverse on Ascend.
 
 Start the FL2VA partition to serve the existing T2VA and FL2VA tasks.
 Select `VDNH3_ATTN` for the DiT role so the other roles use the Ascend
@@ -89,7 +88,6 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni \
 ```
 
 Keep DiT weight offload and reference KV isolation or offload disabled.
-The FLA-NPU frontend uses a Newton–Schulz solve for the linear branch.
 Validate the generated video and audio on the target runtime before deployment.
 
 ## Window layout
