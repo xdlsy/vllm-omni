@@ -52,9 +52,7 @@
          preprocess = feature_preprocessor(q, silu=fuse_silu, qk_l2norm=fuse_qk_l2norm,
 --- a/torch_custom/fla_npu/fla_npu/ops/vdn/frontend.py
 +++ b/torch_custom/fla_npu/fla_npu/ops/vdn/frontend.py
-@@ -101,8 +101,14 @@
-
- def vdn_forward_from_features(q,k,v,beta,bounds,*,frame_mean,down_weight,up_weight,
+@@ -103,4 +103,10 @@
                                dt_bias,a_log,text_k=None,text_v=None,text_beta=None,
 -                              short_conv=None,frame_size=None,frame_tile=None,value_first=False):
 -    """Use local-head alpha weights; text K/V are [L,H,128], beta [L,H] or [L,H,1], post-sigmoid."""
@@ -67,38 +65,21 @@
 +    PyTorch determinism, or False to skip it. None keeps the provider's dispatch.
 +    """
      if torch.is_grad_enabled():
-         raise ValueError("vdn_forward_from_features requires an inference or no_grad context")
-     f,h,s,d=q.shape
-@@ -139,14 +145,15 @@
-             tb=(text_beta.squeeze(-1) if text_beta.ndim == 3 else text_beta).transpose(0,1)
-         else:
+@@ -132,3 +138,4 @@
+     kw=dict(short_conv=short_conv,frame_size=frame_size,frame_tile=frame_tile or _default_frame_tile(q,"newton_schulz"),
+-            fuse_silu=True,fuse_qk_l2norm=True,delta_rule="newton_schulz",pad_tail=True,value_first=value_first)
++            fuse_silu=True,fuse_qk_l2norm=True,delta_rule="newton_schulz",pad_tail=True,value_first=value_first,
++            dynamic_video=dynamic_video)
+     with torch.npu.device(q.device),torch.autocast(device_type=q.device.type,enabled=False):
+@@ -141,4 +148,5 @@
              tk=tv=tb=q.new_empty(0)
 +        fuse_frontend = fuse_frontend and dynamic_video is not True
          tables=None
 -        if (_manual._HAS_KERNEL and down_weight.shape[0]==128 and 64<=f<=96 and 4<=h<=16
 +        if (fuse_frontend and _manual._HAS_KERNEL and down_weight.shape[0]==128 and 64<=f<=96 and 4<=h<=16
              and s==405 and 0<mean.shape[1]<=65536 and length<=min(4096,f*s) and not torch.npu.is_current_stream_capturing()
-             and not torch.npu.matmul.allow_hf32 and torch.are_deterministic_algorithms_enabled()):
-             soc=_device_soc(q.device)
-             if soc is not None:
+@@ -148,3 +156,3 @@
                  tables=_device_tables(q.device,torch.npu.current_stream(q.device).stream_id,f,h,mean.shape[1],length,soc)
 -        if (tables is None and down_weight.shape[0] == 128 and 1 <= f <= 1024 and 1 <= h <= 64
 +        if (fuse_frontend and tables is None and down_weight.shape[0] == 128 and 1 <= f <= 1024 and 1 <= h <= 64
                  and 0 < s and 0 < mean.shape[1] <= 65536 and length <= 65536
-                 and torch.are_deterministic_algorithms_enabled() and not torch.npu.is_current_stream_capturing()
-                 and _manual._dynamic_available(True)):
-@@ -165,11 +172,12 @@
-             alpha=torch.empty((f,h,d),dtype=torch.float32,device=q.device)
-             state=alpha.new_empty((h,d,d)) if length else None
-             extra=(mean,wd,wu,bias,alog,tk,tv,tb,*tables,mean.shape[1],length,steps)
--            output=_manual.try_forward(q,k,v,beta,alpha,bounds,state,frontend=extra,**kw)
-+            output=_manual.try_forward(q,k,v,beta,alpha,bounds,state,frontend=extra,
-+                                       dynamic_video=dynamic_video,**kw)
-             if output is not None:
-                 return output
-         mean,wd,wu,bias,alog=(x.float() for x in (mean,wd,wu,bias,alog))
-         delta=F.linear(F.linear(mean,wd),wu)+bias
-         alpha=torch.exp(-alog.exp().view(1,h,1)*F.softplus(delta.reshape(f,h,d)))
-         state=_bounded_text_state(tk,tv,tb,steps,scale) if length else None
--        return vdn_forward(q,k,v,beta,alpha,bounds,state,**kw)
-+        return vdn_forward(q,k,v,beta,alpha,bounds,state,dynamic_video=dynamic_video,**kw)
