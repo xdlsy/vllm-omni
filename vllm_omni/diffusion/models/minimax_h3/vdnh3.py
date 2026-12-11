@@ -318,6 +318,12 @@ class VDNCheckpoint:
             ):
                 raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
             if (
+                getattr(parallel, "ulysses_mode", "strict") != "strict"
+                or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
+                or getattr(parallel, "ulysses_overlap_chunks", 0) != 0
+            ):
+                raise ValueError("Ascend VDN weight streaming requires strict Ulysses with unchunked HCCL all-to-all")
+            if (
                 not getattr(od_config, "enforce_eager", False)
                 or getattr(od_config, "step_execution", False)
                 or getattr(od_config, "streaming_output", False)
@@ -579,11 +585,17 @@ def _load_npu_vdn_frontend(*, dynamic_video: bool = False):
             "VDN-H3 on Ascend requires fla_npu.ops.vdn.vdn_forward_from_features "
             "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
         ) from e
-    if dynamic_video:
-        if "fuse_frontend" not in inspect.signature(vdn_forward_from_features).parameters:
-            raise ImportError("minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend option")
+    if "fuse_frontend" in inspect.signature(vdn_forward_from_features).parameters:
         return functools.partial(vdn_forward_from_features, fuse_frontend=False)
-    return vdn_forward_from_features
+    if dynamic_video:
+        raise ImportError("minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend option")
+
+    def call_legacy_frontend(*args, **kwargs):
+        if torch.are_deterministic_algorithms_enabled():
+            raise RuntimeError("Deterministic Ascend VDN requires FLA-NPU with the fuse_frontend option")
+        return vdn_forward_from_features(*args, **kwargs)
+
+    return call_legacy_frontend
 
 
 class VDNLinearBranch(nn.Module):

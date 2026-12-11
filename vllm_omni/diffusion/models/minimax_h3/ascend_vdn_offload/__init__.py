@@ -98,21 +98,17 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         if self._read_executor is None:
             self._read_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="adaln-read")
 
-        # The manifest gives each parameter its own byte range. Positional reads
-        # let both threads fill their ranges with the same open file descriptors.
         started = time.perf_counter()
         adaln = self._read_executor.submit(self._pread_spans, adaln_spans, staging)
         try:
             other_bytes = self._pread_spans(other_spans, staging)
         finally:
-            # Join even after a failed read so no worker retains the staging view.
             adaln_bytes = adaln.result()
         self.stats["bytes_read"] += other_bytes + adaln_bytes
         self.stats["read_seconds"] += time.perf_counter() - started
 
     def deactivate(self) -> None:
         try:
-            # Drain the primary prefetch worker before closing its read pool.
             super().deactivate()
         finally:
             if self._read_executor is not None:

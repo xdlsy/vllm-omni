@@ -5,7 +5,8 @@ attention adapter and file-backed DiT weight streaming. This experimental
 configuration uses eight-way Ulysses sequence parallelism (SP8), DiT tensor
 parallelism of one, and W8A8 for the attention and feed-forward projections.
 Use eager, non-streaming, full-request execution and submit one request
-at a time. Keep other DiT weight managers disabled.
+at a time. The SP8 path uses strict Ulysses with an unchunked HCCL all-to-all.
+Keep other DiT weight managers disabled.
 
 This example uses MindIE-SD Laser on eight Ascend A2 devices. Reference
 image, video, and audio tokens remain global context. The
@@ -46,18 +47,19 @@ Set `API_PORT` to an available port. Use `--additional-config` to select the
 prepared overlays. `num_slots` accepts 2 or 3 and defaults to 3. Every rank
 must be able to read the checkpoint and overlays.
 
-To opt in to the dynamic single-kernel video path, build FLA-NPU from
+For dynamic single-kernel video or deterministic VDN execution, build FLA-NPU from
 [revision c4ebf60](https://github.com/flashserve/flash-linear-attention-npu/commit/c4ebf60ee5919eb59b05d760a665fd432b25fd98)
-with the [frontend selector patch](../../../tools/ascend/vdn/fla_npu_vdn_video_only.patch)
+with the [frontend selector patch](gh-file:tools/ascend/vdn/fla_npu_vdn_video_only.patch)
 and install the matching native operators. In the FLA-NPU checkout, apply
 the patch with `git apply --ignore-space-change /path/to/fla_npu_vdn_video_only.patch`
 before building the wheel.
 
 Set the top-level `minimax_h3_vdn_dynamic_video` key in `--additional-config`
-to `true`. It defaults to `false`. With the option enabled, FLA-NPU computes
-frame decay and prompt state using its eager FP32 frontend. vLLM-Omni enables
-deterministic algorithms during the VDN call so FLA-NPU can dispatch the
-dynamic video kernel for supported input shapes, devices, and tensor layouts.
+to `true` to let vLLM-Omni enable deterministic algorithms during the VDN call.
+The key defaults to `false` and then inherits the caller's deterministic setting.
+With the selector installed, FLA-NPU always uses its eager FP32 frontend for
+frame decay and prompt state. Its dynamic video kernel can run in deterministic
+mode for supported shapes, devices, and tensor layouts.
 
 ```bash
 additional_config="$(python - "$FUSED_DIR" "$W8A8_DIR" <<'PY'

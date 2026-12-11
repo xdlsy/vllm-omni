@@ -317,6 +317,20 @@ def test_vdn_weight_streaming_requires_ascend_ref2va_sp8_tp1(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(
+    "transport",
+    [{"ulysses_mode": "advanced_uaa"}, {"ulysses_a2a_backend": "copy_engine"}, {"ulysses_overlap_chunks": 2}],
+)
+def test_vdn_weight_streaming_requires_strict_unchunked_ulysses(tmp_path, monkeypatch, transport):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    config = _ascend_weight_streaming_config(tmp_path, parallel_config=SimpleNamespace(ulysses_degree=8, **transport))
+
+    with pytest.raises(ValueError, match="strict Ulysses with unchunked HCCL"):
+        ckpt.check_serving_contract(partition="ref2va", od_config=config)
+
+
+@pytest.mark.parametrize(
     ("additional", "overrides", "error"),
     [
         ({}, {}, None),

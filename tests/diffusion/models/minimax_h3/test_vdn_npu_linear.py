@@ -132,7 +132,8 @@ def test_npu_linear_branch_matches_torch_reference(monkeypatch, local_projection
 
 
 @pytest.mark.cpu
-def test_dynamic_vdn_selects_video_only_frontend(monkeypatch):
+@pytest.mark.parametrize("dynamic_video", [False, True])
+def test_vdn_selects_fp32_frontend_when_available(monkeypatch, dynamic_video):
     module = ModuleType("fla_npu.ops.vdn")
 
     def frontend(*, fuse_frontend=True):
@@ -140,8 +141,8 @@ def test_dynamic_vdn_selects_video_only_frontend(monkeypatch):
 
     monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    assert vdnh3._load_npu_vdn_frontend() is frontend
-    assert vdnh3._load_npu_vdn_frontend(dynamic_video=True)() is False
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    assert vdnh3._load_npu_vdn_frontend(dynamic_video=dynamic_video)() is False
 
 
 @pytest.mark.cpu
@@ -153,9 +154,29 @@ def test_dynamic_vdn_rejects_frontend_without_fusion_control(monkeypatch):
 
     monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    assert vdnh3._load_npu_vdn_frontend() is frontend
     with pytest.raises(ImportError, match="fuse_frontend"):
         vdnh3._load_npu_vdn_frontend(dynamic_video=True)
+
+
+@pytest.mark.cpu
+def test_legacy_vdn_frontend_requires_fusion_control_for_deterministic_calls(monkeypatch):
+    module = ModuleType("fla_npu.ops.vdn")
+    calls: list[None] = []
+
+    def frontend():
+        calls.append(None)
+
+    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    loaded = vdnh3._load_npu_vdn_frontend()
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    with pytest.raises(RuntimeError, match="fuse_frontend"):
+        loaded()
+    assert not calls
+
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    loaded()
+    assert calls == [None]
 
 
 @pytest.mark.cpu
