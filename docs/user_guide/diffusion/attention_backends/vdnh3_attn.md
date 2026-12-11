@@ -75,10 +75,22 @@ The Video DeltaNet branch requires the frontend from
 [FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
 and its matching operator payload.
 
-Add `--enforce-eager --dtype bfloat16` to the quick start above and keep
-`--task-type fl2va` to serve the existing T2VA and FL2VA tasks. Use tensor
-parallelism for a multi-device deployment. Keep DiT weight offload and
-reference KV isolation or offload disabled.
+Start the FL2VA partition to serve the existing T2VA and FL2VA tasks.
+Select `VDNH3_ATTN` for the DiT role so the other roles use the Ascend
+platform defaults.
+
+```bash
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+vllm serve MiniMaxAI/MiniMax-H3 --omni \
+  --trust-remote-code --task-type fl2va --dtype bfloat16 --enforce-eager \
+  --lora-path OpenVDN/vdn-minimax-h3 \
+  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN"}}}' \
+  --tensor-parallel-size 2 --text-encoder-tp-size 2 --vae-patch-parallel-size 2
+```
+
+Keep DiT weight offload and reference KV isolation or offload disabled.
+The FLA-NPU frontend uses a Newton–Schulz solve for the linear branch.
+Validate the generated video and audio on the target runtime before deployment.
 
 ## Window layout
 
