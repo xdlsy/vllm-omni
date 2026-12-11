@@ -35,6 +35,7 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -298,9 +299,18 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
+        if any(
+            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
+        ):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
         resolved_offload = resolve_offload(od_config)
+        if current_omni_platform.is_npu():
+            if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
+                raise ValueError("VDN-H3 on Ascend requires BF16 weights")
+            if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
+                raise ValueError("VDN-H3 on Ascend requires a resident DiT")
+            if getattr(od_config, "kv_isolate", False) or getattr(od_config, "kv_offload_config", None) is not None:
+                raise ValueError("VDN-H3 on Ascend requires complete conditioning tokens")
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
@@ -503,11 +513,43 @@ def _outside_window_state(
     return left + right
 
 
+@contextmanager
+def _strict_npu_vdn_precision() -> Iterator[None]:
+    """Scope the VDN FP32 solve's precision requirements to Ascend denoising."""
+    matmul, conv = torch.npu.matmul, torch.npu.conv
+    previous = matmul.allow_hf32, conv.allow_hf32
+    if not any(previous):
+        yield
+        return
+    try:
+        matmul.allow_hf32 = False
+        conv.allow_hf32 = False
+        yield
+    finally:
+        matmul.allow_hf32, conv.allow_hf32 = previous
+
+
+def _load_npu_vdn_frontend():
+    try:
+        from fla_npu.ops.vdn import vdn_forward_from_features
+    except ImportError as e:
+        raise ImportError(
+            "VDN-H3 on Ascend requires fla_npu.ops.vdn.vdn_forward_from_features "
+            "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
+        ) from e
+    return vdn_forward_from_features
+
+
 class VDNLinearBranch(nn.Module):
     """OpenVDN's BidirectionalLinearBranch on this rank's heads."""
 
     def __init__(self, hidden: int, heads: int, head_dim: int, config: VDNConfig, *, prefix: str) -> None:
         super().__init__()
+        self._npu_frontend = None
+        if current_omni_platform.is_npu():
+            if config.bridge != "alpha" or head_dim != 128:
+                raise ValueError("VDN-H3 on Ascend requires the alpha bridge and head_dim=128")
+            self._npu_frontend = _load_npu_vdn_frontend()
         local_heads = heads // get_tensor_model_parallel_world_size()
         self.config = config
         self.short_conv = _ShortConv(local_heads * head_dim, config.short_conv) if config.short_conv else None
@@ -581,15 +623,55 @@ class VDNLinearBranch(nn.Module):
         def by_frame(tokens: torch.Tensor) -> torch.Tensor:  # [F*S, h, d] -> [F, h, S, d]
             return tokens.view(frames, per_frame, heads, -1).transpose(1, 2).contiguous()
 
-        state = self._state(
-            by_frame(self._features("k", k[rows], grid)),
-            by_frame(self._features("v", v[rows], grid)),
-            beta[rows].view(frames, per_frame, heads).transpose(1, 2),
-            x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32),
-            text,
-            bounds,
-        )
-        readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)  # [F, h, S, d]
+        video_beta = beta[rows].view(frames, per_frame, heads).transpose(1, 2)
+        frame_mean = x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
+        if self._npu_frontend is None:
+            state = self._state(
+                by_frame(self._features("k", k[rows], grid)),
+                by_frame(self._features("v", v[rows], grid)),
+                video_beta,
+                frame_mean,
+                text,
+                bounds,
+            )
+            readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)
+        else:
+
+            def raw_frames(tokens: torch.Tensor) -> torch.Tensor:
+                return tokens[rows].contiguous().view(frames, per_frame, heads, head_dim).transpose(1, 2)
+
+            short_conv = (
+                {
+                    proj: (
+                        getattr(self.short_conv, f"{proj}_sp").weight,
+                        getattr(self.short_conv, f"{proj}_tm").weight.squeeze(1),
+                    )
+                    for proj in self.short_conv.targets
+                }
+                if self.short_conv is not None
+                else None
+            )
+            clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
+            text_k, text_v, text_beta = text if text is not None else (None, None, None)
+            precision = _strict_npu_vdn_precision() if q.device.type == "npu" else nullcontext()
+            with precision:
+                readout = self._npu_frontend(
+                    raw_frames(q),
+                    raw_frames(k),
+                    raw_frames(v),
+                    video_beta.contiguous(),
+                    torch.tensor(clipped, dtype=torch.int64, device="cpu"),
+                    frame_mean=frame_mean,
+                    down_weight=self.alpha.down.weight,
+                    up_weight=self.alpha.up.weight,
+                    dt_bias=self.alpha.dt_bias,
+                    a_log=self.alpha.A_log,
+                    text_k=text_k,
+                    text_v=text_v,
+                    text_beta=text_beta,
+                    short_conv=short_conv,
+                    frame_size=grid[1:],
+                )
         readout = readout.float()
         readout = readout * torch.rsqrt(readout.pow(2).mean(-1, keepdim=True) + 1e-6) * self.norm.weight.float()
         gate = self.output_gate(x[rows]).float().view(frames, per_frame, heads, head_dim)

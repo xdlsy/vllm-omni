@@ -67,6 +67,19 @@ The checkpoint is a DMD student distilled at 8 steps with H3's default video
 and audio flow shifts of 12 and 3 and the Euler sampler. Requests with a
 different step count, shift, or sampler are rejected.
 
+## Ascend
+
+On Ascend 910B, use BF16, a resident DiT, and one packed request per DiT
+forward. The window softmax uses native `torch_npu.npu_fusion_attention`.
+The Video DeltaNet branch requires the frontend from
+[FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
+and its matching operator payload.
+
+Add `--enforce-eager --dtype bfloat16` to the quick start above and keep
+`--task-type fl2va` to serve the existing T2VA and FL2VA tasks. Use tensor
+parallelism for a multi-device deployment. Keep DiT weight offload and
+reference KV isolation or offload disabled.
+
 ## Window layout
 
 The packed DiT sequence is `[text | conditions | audio | video | padding]`.
