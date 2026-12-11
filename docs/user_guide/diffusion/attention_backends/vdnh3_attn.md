@@ -67,6 +67,29 @@ The checkpoint is a DMD student distilled at 8 steps with H3's default video
 and audio flow shifts of 12 and 3 and the Euler sampler. Requests with a
 different step count, shift, or sampler are rejected.
 
+## Ascend
+
+On Ascend 910B, use BF16, a resident DiT, and one packed request per DiT
+forward. The window softmax uses native `torch_npu.npu_fusion_attention`.
+The Video DeltaNet branch uses the existing PyTorch operations and
+calls `torch.inverse` for the batched FP32 matrix inverse on Ascend.
+
+Start the FL2VA partition to serve the existing T2VA and FL2VA tasks.
+Select `VDNH3_ATTN` for the DiT role so the other roles use the Ascend
+platform defaults.
+
+```bash
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+vllm serve MiniMaxAI/MiniMax-H3 --omni \
+  --trust-remote-code --task-type fl2va --dtype bfloat16 --enforce-eager \
+  --lora-path OpenVDN/vdn-minimax-h3 \
+  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN"}}}' \
+  --tensor-parallel-size 2 --text-encoder-tp-size 2 --vae-patch-parallel-size 2
+```
+
+Keep DiT weight offload and reference KV isolation or offload disabled.
+Validate the generated video and audio on the target runtime before deployment.
+
 ## Window layout
 
 The packed DiT sequence is `[text | conditions | audio | video | padding]`.
