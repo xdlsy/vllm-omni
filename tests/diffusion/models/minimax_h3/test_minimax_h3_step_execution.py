@@ -1509,6 +1509,7 @@ def _candidate_rejections(attention: layer.Attention, record) -> list[str]:
 
 def test_vdn_attention_accepts_only_vdnh3_candidates(monkeypatch):
     """VDN-H3 checkpoints read the frame window only in VDNH3_ATTN, so other profiles are rejected at startup."""
+    monkeypatch.setattr(blocks, "get_sequence_parallel_world_size", lambda: 1)
     monkeypatch.setattr(blocks, "VDNH3HybridAttention", lambda *args, **kwargs: object())
     model = _small_dit(monkeypatch, VDNAttentionBackend)
 
