@@ -35,7 +35,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +59,7 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 from .ascend_vdn_config import AscendVDNOffloadConfig
-from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
+from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -393,6 +393,46 @@ class VDNCheckpoint:
 # --------------------------------------------------------------------------
 # Modules
 # --------------------------------------------------------------------------
+
+
+VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
+VDN_LINEAR_BACKENDS = ("torch", "fla_npu")
+
+
+def resolve_vdn_mindiesd(
+    od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any], *, dynamic_video: bool
+) -> Any | None:
+    """Runtime options that hand VDN to MindIE-SD, or None for the in-tree VDN path.
+
+    An explicit ``minimax_h3_vdn_mindiesd`` is validated here and never falls back: a
+    missing VDN checkpoint, an unsupported combination or a missing SDK raises. ``arch``
+    is read only for an explicit switch.
+    """
+    additional = getattr(od_config, "additional_config", None) or {}
+    linear = additional.get(VDN_MINDIESD)
+    if linear is None:
+        return None
+    if linear not in VDN_LINEAR_BACKENDS:
+        raise ValueError(f"{VDN_MINDIESD} must be one of {VDN_LINEAR_BACKENDS}, got {linear!r}")
+    if checkpoint is None:
+        raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
+    if linear == "fla_npu" and not current_omni_platform.is_npu():
+        raise ValueError(f"{VDN_MINDIESD}='fla_npu' requires an Ascend NPU")
+    if linear != "fla_npu" and (dynamic_video or AscendVDNOffloadConfig.from_additional_config(additional)):
+        raise ValueError(f"minimax_h3_vdn_dynamic_video and Ascend VDN weight streaming need {VDN_MINDIESD}='fla_npu'")
+    try:
+        from .vdn_mindiesd import MindIEVDN
+    except ImportError as exc:
+        raise ImportError(
+            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with mindiesd.layers.flash_attn.VDNAttention: {exc}"
+        ) from exc
+    return MindIEVDN.from_config(
+        checkpoint.config,
+        arch(),
+        linear_backend=linear,
+        spec=_resolve_dit_attention_spec(od_config),
+        dynamic_video=dynamic_video,
+    )
 
 
 def _column(in_features: int, out_features: int, *, bias: bool, prefix: str) -> ColumnParallelLinear:
