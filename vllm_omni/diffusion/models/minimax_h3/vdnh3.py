@@ -628,22 +628,15 @@ def _load_npu_vdn_frontend(*, dynamic_video: bool = False):
             "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
         ) from e
     parameters = inspect.signature(vdn_forward_from_features).parameters
-    if "fuse_frontend" in parameters:
-        if "dynamic_video" in parameters:
-            return functools.partial(vdn_forward_from_features, fuse_frontend=False, dynamic_video=dynamic_video)
-        if not dynamic_video:
-            return functools.partial(vdn_forward_from_features, fuse_frontend=False)
+    if "fuse_frontend" not in parameters:
+        return vdn_forward_from_features
+    if "dynamic_video" in parameters:
+        return functools.partial(vdn_forward_from_features, fuse_frontend=False, dynamic_video=dynamic_video)
     if dynamic_video:
         raise ImportError(
             "minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend and dynamic_video options"
         )
-
-    def call_legacy_frontend(*args, **kwargs):
-        if torch.are_deterministic_algorithms_enabled():
-            raise RuntimeError("Deterministic Ascend VDN requires FLA-NPU with the fuse_frontend option")
-        return vdn_forward_from_features(*args, **kwargs)
-
-    return call_legacy_frontend
+    return functools.partial(vdn_forward_from_features, fuse_frontend=False)
 
 
 class VDNLinearBranch(nn.Module):
@@ -655,6 +648,8 @@ class VDNLinearBranch(nn.Module):
         if current_omni_platform.is_npu():
             if config.bridge != "alpha" or head_dim != 128:
                 raise ValueError("VDN-H3 on Ascend requires the alpha bridge and head_dim=128")
+            if config.short_conv and set(config.short_conv) != {"k", "v"}:
+                raise ValueError("VDN-H3 on Ascend requires short_conv to be off or exactly ('k', 'v')")
             self._npu_frontend = _load_npu_vdn_frontend(dynamic_video=config.npu_dynamic_video)
         local_heads = heads // get_tensor_model_parallel_world_size()
         self.config = config
@@ -771,11 +766,14 @@ class VDNLinearBranch(nn.Module):
             )
             clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
             text_k, text_v, text_beta = text if text is not None else (None, None, None)
+            video_beta = video_beta.contiguous()
+            if video_beta.data_ptr() % 32:
+                video_beta = video_beta.clone()
             frontend_inputs = (
                 raw_frames(q),
                 raw_frames(k),
                 raw_frames(v),
-                video_beta.contiguous(),
+                video_beta,
                 torch.tensor(clipped, dtype=torch.int64, device="cpu"),
             )
             frontend_options = dict(

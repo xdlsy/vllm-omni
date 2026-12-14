@@ -35,9 +35,10 @@ def local_projections(monkeypatch):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("heads", [1, 2])
 @pytest.mark.parametrize("text_len", [0, 3])
-def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, local_projections, text_len):
-    heads, dim = 2, 128
+def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, local_projections, text_len, heads):
+    dim = 128
     hidden = heads * dim
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     frontend = Mock()
@@ -62,7 +63,7 @@ def test_npu_frontend_receives_only_target_video_and_prompt_rows(monkeypatch, lo
     for raw, packed in zip((q, k, v), (qf, kf, vf), strict=True):
         torch.testing.assert_close(packed.transpose(1, 2).reshape(-1, heads, dim), raw[rows])
         assert packed.transpose(1, 2).is_contiguous()
-    assert beta.is_contiguous()
+    assert beta.is_contiguous() and beta.data_ptr() % 32 == 0
     torch.testing.assert_close(beta, beta_logits.sigmoid()[rows].reshape(10, 6, heads).transpose(1, 2))
     assert bounds.device.type == "cpu" and bounds.dtype == torch.int64
     assert bounds.tolist() == [[max(0, lo - 1), min(9, hi - 1)] for lo, hi in window.window_bounds()[1:-1]]
@@ -146,39 +147,57 @@ def test_vdn_selects_dynamic_video_independently_of_determinism(monkeypatch, dyn
     assert vdnh3._load_npu_vdn_frontend(dynamic_video=dynamic_video)() == (False, dynamic_video, deterministic)
 
 
-@pytest.mark.cpu
-def test_dynamic_vdn_requires_an_explicit_video_selector(monkeypatch):
+def _install_vdn_frontend(monkeypatch, frontend):
     module = ModuleType("fla_npu.ops.vdn")
+    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
 
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dynamic_video", [False, True])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_unified_vdn_frontend_is_loaded_directly_in_either_deterministic_mode(
+    monkeypatch, dynamic_video, deterministic
+):
+    frontend = Mock(name="vdn_forward_from_features")
+    module = _install_vdn_frontend(monkeypatch, frontend)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+
+    assert vdnh3._load_npu_vdn_frontend(dynamic_video=dynamic_video) is module.vdn_forward_from_features
+    assert torch.are_deterministic_algorithms_enabled() == deterministic
+
+
+@pytest.mark.cpu
+def test_selector_vdn_frontend_keeps_its_legacy_dispatch(monkeypatch):
     def frontend(*, fuse_frontend=True):
         return fuse_frontend
 
-    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    _install_vdn_frontend(monkeypatch, frontend)
     assert vdnh3._load_npu_vdn_frontend()() is False
     with pytest.raises(ImportError, match="dynamic_video"):
         vdnh3._load_npu_vdn_frontend(dynamic_video=True)
 
 
 @pytest.mark.cpu
-def test_legacy_vdn_frontend_requires_fusion_control_for_deterministic_calls(monkeypatch):
-    module = ModuleType("fla_npu.ops.vdn")
-    calls: list[None] = []
-
-    def frontend():
-        calls.append(None)
-
-    monkeypatch.setattr(module, "vdn_forward_from_features", frontend, raising=False)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    loaded = vdnh3._load_npu_vdn_frontend()
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
-    with pytest.raises(RuntimeError, match="fuse_frontend"):
-        loaded()
-    assert not calls
-
-    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
-    loaded()
-    assert calls == [None]
+@pytest.mark.parametrize(
+    ("short_conv", "accepted"),
+    [((), True), (("k", "v"), True), (("v", "k"), True), (("k",), False), (("q", "k", "v"), False)],
+)
+def test_npu_vdn_accepts_only_k_v_short_conv(monkeypatch, local_projections, short_conv, accepted):
+    config = vdnh3.VDNConfig(2, 1, "both", True, True, "alpha", short_conv)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(vdnh3, "_load_npu_vdn_frontend", Mock())
+    if accepted:
+        branch = vdnh3.VDNLinearBranch(256, 2, 128, config, prefix="test")
+        assert (branch.short_conv is None) == (not short_conv)
+        if short_conv:
+            assert set(branch.short_conv.targets) == {"k", "v"}
+    else:
+        with pytest.raises(ValueError, match="short_conv"):
+            vdnh3.VDNLinearBranch(256, 2, 128, config, prefix="test")
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: False)
+    assert vdnh3.VDNLinearBranch(256, 2, 128, config, prefix="test").config is config
 
 
 @pytest.mark.cpu
