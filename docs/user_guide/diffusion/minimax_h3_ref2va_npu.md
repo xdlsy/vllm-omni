@@ -61,6 +61,15 @@ with either PyTorch deterministic setting and leaves that setting untouched.
 With the selector installed, FLA-NPU always uses its eager FP32 frontend for
 frame decay and prompt state.
 
+This example leaves VDN delegation disabled. To delegate both attention
+branches to MindIE-SD, add
+`"minimax_h3_vdn_mindiesd": "fla_npu"` to the top level of the same
+`--additional-config` JSON. This SP8 streaming setup requires `fla_npu` and
+rejects `torch`. The selection needs a MindIE-SD installation that exports
+`mindiesd.layers.flash_attn.VDNAttention`. The
+[VDN-H3 backend guide](attention_backends/vdnh3_attn.md#optional-mindie-sd-execution)
+describes the option.
+
 ```bash
 additional_config="$(python - "$FUSED_DIR" "$W8A8_DIR" <<'PY'
 import json
