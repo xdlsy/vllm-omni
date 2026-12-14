@@ -104,6 +104,33 @@ generation quality and performance still require device validation.
 For experimental eight-device serving with SP8, W8A8 projections, and
 layerwise weight streaming, see [MiniMax-H3 Ref2VA on Ascend](../minimax_h3_ref2va_npu.md).
 
+## Optional MindIE-SD execution
+
+`additional_config.minimax_h3_vdn_mindiesd` is unset by default, so the
+in-tree implementation remains active. To delegate both VDN branches, add
+this field to the existing `--additional-config` JSON object.
+
+```json
+{"minimax_h3_vdn_mindiesd": "fla_npu"}
+```
+
+The value selects the linear branch backend and is either `torch` or
+`fla_npu`. An explicit selection requires a MindIE-SD installation that
+exports `mindiesd.layers.flash_attn.VDNAttention`, a VDN checkpoint and
+`VDNH3_ATTN`, BF16, and one packed request per DiT forward. vLLM-Omni keeps
+the input projection, weight loading and scheduling. One call passes the
+hidden states, the raw QKV, the RoPE table and the window layout, and the
+SDK returns one tensor with both branches gated, projected and summed.
+An incompatible configuration raises an error at startup.
+
+| Value | Linear branch | Use it for | Requirements |
+| --- | --- | --- | --- |
+| `torch` | PyTorch | A resident DiT on one device or with tensor parallelism. The `flash_attn` window provider needs no FLA | MindIE-SD with the selected window provider |
+| `fla_npu` | FLA-NPU | Dynamic video dispatch and the SP8, TP1 streaming offload | Ascend with the FLA-NPU VDN frontend from this page |
+
+The existing window provider and sparsity options still apply. Dynamic video and
+Ascend weight streaming require `fla_npu` when delegation is enabled.
+
 ## Window layout
 
 The packed DiT sequence is `[text | conditions | audio | video | padding]`.
