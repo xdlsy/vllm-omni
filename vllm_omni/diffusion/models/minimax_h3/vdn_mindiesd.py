@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+    from vllm_omni.diffusion.attention.layer import ScheduleCandidate
 
 
 def window_options(spec: Any) -> tuple[str, float]:
@@ -161,7 +162,19 @@ class OmniVDNAttention(VDNAttention):
             attention.skip_sequence_parallel = True
         checks = attention._schedule_candidate_checks
         checks[checks.index(old._vsa_candidate_needs_gate)] = self._vsa_candidate_needs_gate
-        attention.add_schedule_candidate_check(_vdn_requires_vdnh3_candidate)
+        attention.add_schedule_candidate_check(self._check_vdn_candidate)
+
+    def _check_vdn_candidate(self, record: ScheduleCandidate) -> str | None:
+        reason = _vdn_requires_vdnh3_candidate(record)
+        if reason is not None:
+            return reason
+        candidate = window_options(record.spec)
+        if candidate != self.window:
+            return (
+                f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window "
+                f"{self.window}, but the schedule candidate runs {candidate}"
+            )
+        return None
 
     def forward(
         self,

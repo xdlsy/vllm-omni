@@ -302,8 +302,8 @@ def test_install_keeps_names_factories_and_schedule_checks(sdk):
     checks = layer.attention._schedule_candidate_checks
     assert checks[0] is blocks._candidate_excludes_packed_padding
     assert checks[1] == layer._vsa_candidate_needs_gate and checks[1].__self__ is layer
-    assert checks[2] is blocks._vdn_requires_vdnh3_candidate
-    assert all(check(SimpleNamespace(backend_cls=VDN)) is None for check in checks)
+    assert checks[2] == layer._check_vdn_candidate
+    assert all(check(SimpleNamespace(backend_cls=VDN, spec=None)) is None for check in checks)
     assert "VSA compression gate" in checks[1](SimpleNamespace(backend_cls=VSA))
     assert "VDNH3_ATTN" in checks[2](SimpleNamespace(backend_cls=FLASH))
     assert all(param.missing_param_init == "error" for param in layer.vdn.linear_attention.alpha.parameters())
@@ -379,6 +379,21 @@ def test_forward_rejects_another_scheduled_window(sdk, window):
     with pytest.raises(ValueError, match="configured VDNH3_ATTN window"):
         layer(torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16), **packed(window))
     assert layer.calls == []
+
+
+@pytest.mark.parametrize(
+    "scheduled",
+    [
+        SimpleNamespace(vdn_npu_provider="laser"),
+        SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_npu_sparsity=0.7),
+    ],
+)
+def test_schedule_check_rejects_another_window_at_startup(sdk, scheduled):
+    configured = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_npu_sparsity=0.5)
+    layer = install(resolve("torch", spec=configured), old_layer(spec=configured))
+    check = layer.attention._schedule_candidate_checks[-1]
+    assert check(SimpleNamespace(backend_cls=VDN, spec=configured)) is None
+    assert "configured VDNH3_ATTN window" in check(SimpleNamespace(backend_cls=VDN, spec=scheduled))
 
 
 def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch):
