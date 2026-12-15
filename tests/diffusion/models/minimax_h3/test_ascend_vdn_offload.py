@@ -142,3 +142,49 @@ def test_ascend_parallel_checkpoint_reads_handle_short_reads(tmp_path, monkeypat
         assert len(reader_threads) == 2
     finally:
         offloader.deactivate()
+
+
+def test_ascend_host_cache_keeps_bitwise_payload_across_device_parking(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _AscendVDNWeightOffloader
+
+    model = nn.Module()
+    model.arch = SimpleNamespace()
+    model.blocks = nn.ModuleList([nn.Module(), nn.Module()])
+    payloads = [b"\x00\x80\xff\x7f", b"\x12\x34\x56\x78"]
+    blocks = [dict(bytes=len(payload), parameters=[]) for payload in payloads]
+    manifest = dict(blocks=blocks, model_path=str(tmp_path), resident_tensors=[])
+    offload = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+
+    reads = []
+    original_empty = torch.empty
+
+    def allocate_cpu(*args, pin_memory=False, **kwargs):
+        assert pin_memory
+        return original_empty(*args, **kwargs)
+
+    def stage(_, block, staging):
+        index = next(index for index, candidate in enumerate(blocks) if candidate is block)
+        reads.append(index)
+        staging[:] = payloads[index]
+
+    monkeypatch.delenv("VDN_PREFETCH_CPU_SETS", raising=False)
+    monkeypatch.setattr(torch, "empty", allocate_cpu)
+    monkeypatch.setattr(FileBackedBlockOffloader, "_stage_block", stage)
+
+    with pytest.raises(ValueError, match="needs 8 bytes"):
+        offload._prepare_host_cache(7)
+    assert reads == []
+
+    offload._prepare_host_cache(8)
+    first = offload._host_block(0, 0)
+    assert first.view(torch.uint8).numpy().tobytes() == payloads[0]
+    assert offload._host_block(1, 1).view(torch.uint8).numpy().tobytes() == payloads[1]
+    assert reads == [0, 1]
+
+    offload.park_device()
+    assert offload._host_block(0, 1) is first
+    assert reads == [0, 1]
+    offload.deactivate()
+    assert not offload._host_cache
