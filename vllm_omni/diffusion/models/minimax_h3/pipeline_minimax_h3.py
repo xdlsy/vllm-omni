@@ -190,8 +190,8 @@ from .lora import (
     parse_pika_turbo_filename,
 )
 from .minimax_h3_blocks import (
-    MiniMaxH3Attention,
     _attention_isolates_packed_requests,
+    _is_attention_layer,
 )
 from .minimax_h3_transformer import MiniMaxH3DiTModel
 from .npu.lora import (
@@ -236,7 +236,7 @@ from .vae import (
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
-from .vdnh3 import VDNCheckpoint
+from .vdnh3 import VDNCheckpoint, resolve_vdn_mindiesd
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -1504,6 +1504,12 @@ class MiniMaxH3Pipeline(
             raise ValueError("minimax_h3_vdn_dynamic_video must be a boolean")
         if vdn_dynamic_video and (self._vdn is None or self.device.type != "npu"):
             raise ValueError("minimax_h3_vdn_dynamic_video requires a VDN-H3 checkpoint on Ascend")
+        vdn_sdk = resolve_vdn_mindiesd(
+            od_config,
+            self._vdn,
+            lambda: self.transformer.arch,
+            dynamic_video=vdn_dynamic_video,
+        )
         if self._vdn is not None:
             if modular:
                 raise ValueError("VDN-H3 requires the native MiniMax-H3 checkpoint partitions")
@@ -1515,9 +1521,14 @@ class MiniMaxH3Pipeline(
                 od_config.revision,
                 self._vdn.root,
             )
+            vdn_config = replace(self._vdn.config, npu_dynamic_video=vdn_dynamic_video)
             # The hybrid modules must exist before the branch tensors stream in.
             with torch.device("meta") if self._ascend_vdn_offload is not None else nullcontext():
-                self.transformer.enable_vdn(replace(self._vdn.config, npu_dynamic_video=vdn_dynamic_video))
+                if vdn_sdk is None:
+                    self.transformer.enable_vdn(vdn_config)
+                else:
+                    self.transformer.enable_vdn(vdn_config, sdk=vdn_sdk)
+
             if self._ascend_vdn_offload is not None:
                 from .ascend_vdn_offload import install_ascend_vdn_offload
 
@@ -2508,7 +2519,7 @@ class MiniMaxH3Pipeline(
                 offloader.activate()
                 yield
             finally:
-                offloader.deactivate()
+                getattr(offloader, "park_device", offloader.deactivate)()
             return
         controller = getattr(self, "_dlo_residency_controller", None)
         if controller is not None and enabled:
@@ -5099,7 +5110,7 @@ class MiniMaxH3Pipeline(
         cu_seqlens outright — either would silently attend across request
         boundaries.
         """
-        attentions = [module for module in transformer.modules() if isinstance(module, MiniMaxH3Attention)]
+        attentions = [module for module in transformer.modules() if _is_attention_layer(module)]
         if not attentions:
             return False
         # Each layer is checked against the backend it runs under the published progress: inside a

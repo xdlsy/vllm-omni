@@ -72,8 +72,13 @@ different step count, shift, or sampler are rejected.
 The standard Ascend VDN path uses BF16, one packed request per DiT
 forward, tensor parallelism, and a resident DiT. Use an Ascend runtime with
 `torch_npu` and the VDN frontend from [FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
-with its matching 910B operator payload. Laser and Eagle also require
-MindIE-SD with the corresponding custom operators.
+at [revision a1d5e6b](https://github.com/juyangokok/flash-linear-attention-npu/commit/a1d5e6bfb61ba7a3de46c609a53c9706f1c43766)
+and its matching operator on Ascend 910B with CANN 8.5 or later. Use
+`FLA_NPU_OPS=vdn_forward` at build time to select the operator. This revision
+needs no selector patch. The unified kernel accepts and returns BF16 video
+features and supports both PyTorch determinism settings. Stream capture is
+unsupported. FLA-NPU requires short convolution on both K and V or neither.
+Laser and Eagle also require the corresponding MindIE-SD custom operators.
 
 Use the same command as above with `--enforce-eager`. Replace the backend
 flag with this DiT-specific configuration for the Flash Attention baseline:
@@ -103,6 +108,35 @@ generation quality and performance still require device validation.
 
 For experimental eight-device serving with SP8, W8A8 projections, and
 layerwise weight streaming, see [MiniMax-H3 Ref2VA on Ascend](../minimax_h3_ref2va_npu.md).
+
+## Optional MindIE-SD execution
+
+`additional_config.minimax_h3_vdn_mindiesd` is unset by default, so the
+in-tree implementation remains active. To delegate both VDN branches, add
+this field to the existing `--additional-config` JSON object.
+
+```json
+{"minimax_h3_vdn_mindiesd": "fla_npu"}
+```
+
+The value selects the linear branch backend and is either `torch` or
+`fla_npu`. An explicit selection requires a MindIE-SD installation that
+exports `mindiesd.layers.flash_attn.VDNAttention`, a VDN checkpoint and
+`VDNH3_ATTN`, BF16, and one packed request per DiT forward. vLLM-Omni keeps
+the input projection, weight loading and scheduling. One call passes the
+hidden states, the raw QKV, the RoPE table and the window layout, and the
+SDK returns one tensor with both branches gated, projected and summed.
+An incompatible configuration raises an error at startup.
+
+| Value | Linear branch | Use it for | Requirements |
+| --- | --- | --- | --- |
+| `torch` | PyTorch | A resident DiT on one device or with tensor parallelism. The `flash_attn` window provider needs no FLA | MindIE-SD with the selected window provider |
+| `fla_npu` | FLA-NPU | The SP8, TP1 streaming offload | Ascend with the FLA-NPU VDN frontend from this page |
+
+The existing window provider and sparsity options still apply. Both Ascend
+weight streaming and `minimax_h3_vdn_dynamic_video=true` require `fla_npu`
+when delegation is enabled. The unified frontend selects the same kernel
+for either value of this compatibility option.
 
 ## Window layout
 
