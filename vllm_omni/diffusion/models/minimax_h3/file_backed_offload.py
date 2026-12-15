@@ -196,22 +196,26 @@ class FileBackedBlockOffloader:
                 start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
                 self._read_into(source, staging[start : start + source["bytes"]])
 
-    @torch.inference_mode()
-    def _prefetch(self, index: int, compute_done: torch.Event | None) -> torch.Event:
-        assert self.copy_stream is not None
-        slot = index % self.num_slots
+    def _host_block(self, index: int, slot: int) -> torch.Tensor:
         h2d_done = self.h2d_done[slot]
         if h2d_done is not None:
             h2d_done.synchronize()
         block = self.blocks[index]
         with memoryview(self.cpu_slots[slot].view(torch.uint8).numpy()) as staging:
             self._stage_block(block, staging)
+        return self.cpu_slots[slot][: block["bytes"] // 2]
+
+    @torch.inference_mode()
+    def _prefetch(self, index: int, compute_done: torch.Event | None) -> torch.Event:
+        assert self.copy_stream is not None
+        slot = index % self.num_slots
+        block = self.blocks[index]
+        source = self._host_block(index, slot)
         ready = torch.Event(device=self.device)
         with self.copy_stream:
             if compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
-            size = block["bytes"] // 2
-            self.gpu_slots[slot][:size].copy_(self.cpu_slots[slot][:size], non_blocking=True)
+            self.gpu_slots[slot][: source.numel()].copy_(source, non_blocking=True)
             for entry in block["parameters"]:
                 self._convert_weight_layout(entry, self._block_tensor(entry, slot))
             ready.record(self.copy_stream)
