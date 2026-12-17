@@ -10,9 +10,10 @@ scheduling; the SDK runs both VDN branches and returns one ``[L, hidden]`` tenso
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 from mindiesd.layers.flash_attn import VDNAttention
@@ -55,11 +56,25 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.layer import ScheduleCandidate
 
 
-def window_options(spec: Any) -> tuple[str, float]:
-    """The window provider and sparsity the VDNH3_ATTN impl runs for this ``AttentionSpec``."""
-    return (
-        getattr(spec, "vdn_npu_provider", None) or "flash_attn",
+class WindowOptions(NamedTuple):
+    provider: str
+    sparsity: float
+    kv_layout: str
+    dense_backend: str
+
+
+def window_options(spec: Any, legacy_dense: str | None = None) -> WindowOptions:
+    """Normalize startup and scheduled windows using the same frozen defaults."""
+    provider = getattr(spec, "vdn_npu_provider", None) or "flash_attn"
+    layout = getattr(spec, "vdn_kv_layout", None)
+    dense = getattr(spec, "vdn_dense_backend", None)
+    if provider == "eagle_bsa" and layout is None and legacy_dense is not None:
+        layout, dense = "paged", dense or legacy_dense
+    return WindowOptions(
+        provider,
         float(getattr(spec, "vdn_npu_sparsity", None) or 0.0),
+        layout or "contiguous",
+        dense or "flash_attn",
     )
 
 
@@ -141,11 +156,12 @@ class MindIEVDN:
 
     config: dict[str, Any]
     linear_backend: str
-    window: tuple[str, float]
+    window: WindowOptions
     dynamic_video: bool
     parallel: dict[str, Any] | None
     sp_size: int
     options: MindIEVDNRuntimeConfig = field(default_factory=MindIEVDNRuntimeConfig)
+    legacy_dense: str | None = None
 
     @classmethod
     def from_config(
@@ -162,13 +178,20 @@ class MindIEVDN:
         sp_size = get_sequence_parallel_world_size()
         if arch.num_attention_heads % sp_size:
             raise ValueError(f"VDN attention heads must be divisible by Ulysses SP size {sp_size}")
+        legacy_dense = None
+        if os.getenv("VDN_G3_PAGED") == "1":
+            legacy_dense = "laser" if os.getenv("VDN_G3_DENSE_LASER") == "1" else "flash_attn"
+        window = window_options(spec, legacy_dense)
+        if window.kv_layout == "paged" and sp_size == 1:
+            raise ValueError("Paged VDN requires Ulysses sequence parallelism")
         parallel = _sdk_parallel(sp_size)
         if parallel is not None:
             parallel.update(runtime.parallel_options())
         return cls(
             config=sdk_config(config, arch),
             linear_backend=linear_backend,
-            window=window_options(spec),
+            window=window,
+            legacy_dense=legacy_dense,
             dynamic_video=dynamic_video,
             parallel=parallel,
             sp_size=sp_size,
@@ -217,12 +240,18 @@ class OmniVDNAttention(VDNAttention):
         backend = attention.attn_backend.get_name()
         if backend != "VDNH3_ATTN":
             raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {old._prefix} resolved {backend}")
-        window_backend, sparsity = runtime.window
+        window = runtime.window
+        # Preserve the old SDK signature for ordinary G2 runs. Explicit contiguous
+        # must also override a legacy paged environment in the SDK.
+        window_kwargs = {}
+        if window.kv_layout == "paged" or (window.provider == "eagle_bsa" and runtime.legacy_dense is not None):
+            window_kwargs = dict(kv_layout=window.kv_layout, dense_backend=window.dense_backend)
         super().__init__(
             config=runtime.config,
-            window_backend=window_backend,
+            window_backend=window.provider,
             linear_backend=runtime.linear_backend,
-            sparsity=sparsity,
+            sparsity=window.sparsity,
+            **window_kwargs,
             laser_input_scale=MINIMAX_H3_LASER_INPUT_SCALE,
             dynamic_video=runtime.dynamic_video,
             parallel=runtime.parallel,
@@ -238,6 +267,7 @@ class OmniVDNAttention(VDNAttention):
         self.local_heads = old.num_heads
         self.head_dim = old.head_dim
         self.window = runtime.window
+        self._legacy_dense = runtime.legacy_dense
         self.sp_size = runtime.sp_size
         self.reuse_activation_quant = runtime.options.reuse_activation_quant
         if self.sp_size > 1:
@@ -256,10 +286,10 @@ class OmniVDNAttention(VDNAttention):
         )
 
     def _check_vdn_candidate(self, record: ScheduleCandidate) -> str | None:
-        reason = _vdn_requires_vdnh3_candidate(record)
+        reason = _vdn_requires_vdnh3_candidate(record, delegated=True)
         if reason is not None:
             return reason
-        candidate = window_options(record.spec)
+        candidate = window_options(record.spec, self._legacy_dense)
         if candidate != self.window:
             return (
                 f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window "
@@ -293,7 +323,11 @@ class OmniVDNAttention(VDNAttention):
         ):
             raise ValueError(f"{self._prefix} needs one complete VDN window without reference KV shortcuts")
         _, backend, spec = self.attention.effective_attention()
-        if backend is None or backend.get_name() != "VDNH3_ATTN" or window_options(spec) != self.window:
+        if (
+            backend is None
+            or backend.get_name() != "VDNH3_ATTN"
+            or window_options(spec, self._legacy_dense) != self.window
+        ):
             raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
         layout = dict(
             used=vdn_window.used,

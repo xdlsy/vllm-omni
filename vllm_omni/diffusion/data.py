@@ -2812,10 +2812,23 @@ class AttentionSpec:
     skip_calibration: dict | None = field(default=None, repr=False)
     vdn_npu_provider: str | None = None
     vdn_npu_sparsity: float | None = None
+    vdn_kv_layout: str | None = None
+    vdn_dense_backend: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
             raise TypeError(f"Expected str for AttentionSpec.backend, got {type(self.backend)!r}")
+        if self.vdn_kv_layout is not None or self.vdn_dense_backend is not None:
+            if self.backend.upper() != "VDNH3_ATTN":
+                raise ValueError("vdn_kv_layout and vdn_dense_backend require VDNH3_ATTN")
+            if self.vdn_kv_layout == "paged" and self.vdn_npu_provider != "eagle_bsa":
+                raise ValueError("vdn_kv_layout='paged' requires vdn_npu_provider='eagle_bsa'")
+            if self.vdn_kv_layout not in (None, "contiguous", "paged"):
+                raise ValueError("vdn_kv_layout must be contiguous or paged")
+            if self.vdn_dense_backend not in (None, "flash_attn", "laser"):
+                raise ValueError("vdn_dense_backend must be flash_attn or laser")
+            if self.vdn_dense_backend == "laser" and self.vdn_kv_layout != "paged":
+                raise ValueError("vdn_dense_backend='laser' requires vdn_kv_layout='paged'")
         if self.vdn_npu_provider is not None or self.vdn_npu_sparsity is not None:
             if self.backend.upper() != "VDNH3_ATTN":
                 raise ValueError("vdn_npu_provider and vdn_npu_sparsity require VDNH3_ATTN")
@@ -2916,6 +2929,10 @@ class AttentionSpec:
             kw["vdn_npu_provider"] = self.vdn_npu_provider
         if self.vdn_npu_sparsity is not None:
             kw["vdn_npu_sparsity"] = self.vdn_npu_sparsity
+        if self.vdn_kv_layout is not None:
+            kw["vdn_kv_layout"] = self.vdn_kv_layout
+        if self.vdn_dense_backend is not None:
+            kw["vdn_dense_backend"] = self.vdn_dense_backend
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -3159,6 +3176,8 @@ class AttentionConfig:
             "sla",
             "vdn_npu_provider",
             "vdn_npu_sparsity",
+            "vdn_kv_layout",
+            "vdn_dense_backend",
             "name",
             "config",
         }

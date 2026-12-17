@@ -234,6 +234,10 @@ class VDNAttentionImpl(FlashAttentionImpl):
         options = dict(backend_kwargs or {})
         provider = options.pop("vdn_npu_provider", None)
         sparsity = options.pop("vdn_npu_sparsity", None)
+        # Only OmniVDNAttention consumes paged metadata. The native implementation
+        # also exists while the DiT is being initialized, before SDK delegation.
+        self._vdn_paged = options.pop("vdn_kv_layout", None) == "paged"
+        options.pop("vdn_dense_backend", None)
         if (provider is not None or sparsity is not None) and not current_omni_platform.is_npu():
             raise ValueError("vdn_npu_provider and vdn_npu_sparsity require an Ascend NPU")
         super().__init__(
@@ -261,7 +265,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             causal=causal,
             num_kv_heads=num_kv_heads,
             prefix=prefix,
-            backend_kwargs=backend_kwargs,
+            backend_kwargs=options or None,
         )
 
     def forward_npu(
@@ -271,6 +275,8 @@ class VDNAttentionImpl(FlashAttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        if self._vdn_paged:
+            raise ValueError("Paged VDN requires delegation to MindIE-SD and cannot run the native window")
         window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
         if attn_metadata is None or window is None:
             return super().forward_npu(query, key, value, attn_metadata)
