@@ -1709,6 +1709,12 @@ class MiniMaxH3Pipeline(
                     self.transformer.enable_vdn(vdn_config)
                 else:
                     self.transformer.enable_vdn(vdn_config, sdk=vdn_sdk)
+                    if self._ascend_vdn_offload is None:
+                        if (vdn_sdk.options.weight_nz or vdn_sdk.options.qbmm_swiglu) and self.device.type != "npu":
+                            raise ValueError("VDN NZ weights and quantized SwiGLU require an Ascend device")
+                        self._convert_resident_vdn_weights_nz = vdn_sdk.options.weight_nz
+                        for block in self.transformer.blocks:
+                            block.mlp.qbmm_swiglu_enabled = vdn_sdk.options.qbmm_swiglu
 
             if self._ascend_vdn_offload is not None:
                 from .ascend_vdn_offload import install_ascend_vdn_offload
@@ -2065,6 +2071,13 @@ class MiniMaxH3Pipeline(
             # staging snapshots before the next model allocates its weights.
             gc.collect()
             self._release_stage_cache()
+
+    def postprocess_loaded_weights(self) -> None:
+        """Convert resident VDN linear weights after quantization postprocessing."""
+        if getattr(self, "_convert_resident_vdn_weights_nz", False):
+            from .ascend_vdn_offload.quantized_projection import convert_resident_weights_nz
+
+            convert_resident_weights_nz(self.transformer)
 
     def load_weights(
         self,
