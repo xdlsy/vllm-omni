@@ -305,7 +305,10 @@ def _init_sp_window_return_group(
     ):
         logger.info("VDN window group requires NPU and WORLD-wide pure Ulysses SP2/4/8 bootstrap")
         return
-    from mindiesd.parallel.vdn_collectives import create_aicpu_window_group, create_hccl_window_group
+    try:
+        from mindiesd.parallel.vdn_collectives import create_aicpu_window_group, create_hccl_window_group
+    except ImportError as error:
+        raise RuntimeError("VDN window return groups require MindIE-SD with independent SP groups") from error
 
     qualified_runtime = os.environ.get("VLLM_OMNI_VDN_AICPU_WINDOW_RUNTIME")
     for ranks in rank_groups:

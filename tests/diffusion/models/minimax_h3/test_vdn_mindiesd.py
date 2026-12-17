@@ -47,6 +47,8 @@ class Linear(nn.Module):
 class SDKLayer(nn.Module):
     """Stand-in for ``mindiesd.layers.flash_attn.VDNAttention``."""
 
+    window_capabilities = frozenset({"explicit_layout", "paged_adapter"})
+
     def __init__(
         self,
         config,

@@ -241,11 +241,15 @@ class OmniVDNAttention(VDNAttention):
         if backend != "VDNH3_ATTN":
             raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {old._prefix} resolved {backend}")
         window = runtime.window
-        # Preserve the old SDK signature for ordinary G2 runs. Explicit contiguous
-        # must also override a legacy paged environment in the SDK.
+        caps = getattr(VDNAttention, "window_capabilities", ())
         window_kwargs = {}
-        if window.kv_layout == "paged" or (window.provider == "eagle_bsa" and runtime.legacy_dense is not None):
-            window_kwargs = dict(kv_layout=window.kv_layout, dense_backend=window.dense_backend)
+        if window.kv_layout == "paged" and "paged_adapter" not in caps:
+            raise ValueError("Paged VDN requires a MindIE-SD build with the paged window adapter")
+        if window.provider == "eagle_bsa":
+            if "explicit_layout" in caps:
+                window_kwargs = dict(kv_layout=window.kv_layout, dense_backend=window.dense_backend)
+            elif runtime.legacy_dense is not None or window.kv_layout == "paged":
+                raise ValueError("MindIE-SD cannot guarantee the requested explicit VDN layout")
         super().__init__(
             config=runtime.config,
             window_backend=window.provider,
