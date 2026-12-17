@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
+from itertools import product
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -307,6 +308,182 @@ def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypat
         assert cache.misses == 2
 
 
+def _online_test_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.quantization import int8_config
+
+    class TestOnlineMethod:
+        pass
+
+    _, cpu_quantize = _fake_quantization()
+
+    def quantize_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        values, scales = cpu_quantize(weight)
+        return values.t().contiguous(), scales
+
+    monkeypatch.setattr(int8_config, "NPUInt8OnlineLinearMethod", TestOnlineMethod)
+    monkeypatch.setattr(int8_config, "quantize_npu_int8_weight", quantize_weight)
+    model = nn.Module()
+    model.arch = SimpleNamespace(num_attention_heads=2, attention_head_dim=2)
+    model.adaln_cache = SimpleNamespace(offload_weights=False)
+    model.blocks = nn.ModuleList([nn.Module(), nn.Module(), nn.Module()])
+    model.token_refiner = nn.Module()
+    model.token_refiner.blocks = nn.ModuleList([nn.Module()])
+    base, overlay, branch = {}, {}, {}
+
+    def linear(name: str, out_features: int, source: dict[str, torch.Tensor], value: int, *, bias=False) -> None:
+        parts = name.split(".")
+        parent = model
+        for part in parts[:-1]:
+            if not hasattr(parent, part):
+                parent.add_module(part, nn.Module())
+            parent = getattr(parent, part)
+        layer = nn.Linear(3, out_features, bias=bias, dtype=torch.bfloat16, device="meta")
+        layer.quant_method = TestOnlineMethod()
+        parent.add_module(parts[-1], layer)
+        source[f"{name}.weight"] = torch.arange(out_features * 3).view(out_features, 3).to(torch.bfloat16) + value
+        if bias:
+            source[f"{name}.bias"] = torch.arange(out_features).to(torch.bfloat16)
+
+    layers = ("blocks.0", "blocks.1", "blocks.2", "token_refiner.blocks.0")
+    projections = (("attn.qkv_proj", 12), ("attn.out_proj", 4), ("mlp.fc1", 8), ("mlp.fc2", 4))
+    for prefix, (path, width) in product(layers, projections):
+        linear(f"{prefix}.{path}", width, base, 0)
+    linear("condition_proj", 4, base, -1, bias=True)
+    for i in range(3):
+        prefix = f"blocks.{i}.attn.vdn"
+        for path, width in (
+            ("linear_attention.beta_proj", 2),
+            ("linear_attention.output_gate.down", 2),
+            ("linear_attention.output_gate.up", 4),
+            ("softmax_gate.up", 2),
+            ("to_out_linear", 4),
+        ):
+            linear(f"{prefix}.{path}", width, branch, i, bias=path.endswith(".up"))
+    fused_name = "blocks.0.attn.qkv_proj.weight"
+    overlay[fused_name] = base[fused_name] + 41
+    model.vdn_parameter_names = lambda: set(branch)
+
+    def save_indexed(name: str, data: dict[str, torch.Tensor]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        filename = "weights.safetensors"
+        save_file(data, root / filename)
+        (root / "weights.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(data, filename)}),
+            encoding="utf-8",
+        )
+        return root
+
+    base_path = save_indexed("base", base)
+    overlay_path = save_indexed("fused", overlay)
+    branch_path = tmp_path / "branch.safetensors"
+    save_file(
+        {
+            name.replace("blocks.", "transformer_blocks.", 1).replace(".attn.vdn.", ".attn."): data
+            for name, data in branch.items()
+        },
+        branch_path,
+    )
+    checkpoint = SimpleNamespace(_branch_file=branch_path, _loras={fused_name: None})
+
+    return model, checkpoint, base_path, overlay_path, fused_name, overlay, branch
+
+
+def test_online_checkpoint_builds_and_stages_unique_projection_weights(tmp_path, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _mark_loaded_linear_methods
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.checkpoint import build_weight_manifest
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+
+    model, checkpoint, base_path, overlay_path, fused_name, overlay, branch = _online_test_checkpoint(
+        tmp_path, monkeypatch
+    )
+    manifest, host = build_weight_manifest(
+        model,
+        checkpoint,
+        base_path,
+        overlay_path,
+        None,
+        {},
+        online_device=torch.device("cpu"),
+    )
+    assert not host
+    assert len(manifest["generated_tensors"]) == 2 * (3 * 9 + 5)
+    resident = {entry["runtime_name"] for entry in manifest["resident_tensors"]}
+    assert "condition_proj.weight_scale" in resident and "condition_proj.bias" in resident
+    grouped = _reorder_grouped_qkv_to_qkv(overlay[fused_name], num_query_groups=2, heads_per_group=1, head_dim=2)
+    torch.testing.assert_close(manifest["generated_tensors"][fused_name], grouped.to(torch.int8).t(), rtol=0, atol=0)
+
+    offload = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    _mark_loaded_linear_methods(model, offload)
+    for layer in model.modules():
+        if isinstance(layer, nn.Linear):
+            assert layer._already_called_process_weights_after_loading
+    offload._validate_checkpoint()
+    offload.gpu_slots = [torch.zeros(offload.max_bytes // 2, dtype=torch.bfloat16) for _ in range(2)]
+    try:
+        for index, block in enumerate(offload.blocks):
+            slot = index % 2
+            with memoryview(offload.gpu_slots[slot].view(torch.uint8).numpy()) as staging:
+                offload._stage_block(block, staging)
+            for entry in block["parameters"]:
+                name = entry["runtime_name"]
+                expected = manifest["generated_tensors"].get(name, branch.get(name))
+                assert torch.equal(offload._block_tensor(entry, slot), expected)
+        peak = offload._host_cache_peak_bytes()
+        original_empty = torch.empty
+        monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: original_empty(*a, **kw))
+        offload._prepare_host_cache(peak)
+        first = offload._host_block(0, 0)
+        pointer = first.view(torch.uint8).data_ptr()
+        position = manifest["blocks"][0]["parameters"][0]["buffer_offset"]
+        assert manifest["generated_tensors"][fused_name].data_ptr() == pointer + position
+        offload.park_device()
+        assert offload._host_block(0, 1) is first
+    finally:
+        offload.deactivate()
+
+
+def test_online_checkpoint_activates_resident_int8_and_bf16(tmp_path, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.checkpoint import build_weight_manifest
+
+    model, checkpoint, base, overlay, *_ = _online_test_checkpoint(tmp_path, monkeypatch)
+    device = torch.device("cpu")
+    manifest, _ = build_weight_manifest(model, checkpoint, base, overlay, None, {}, online_device=device)
+    weight_name = "token_refiner.blocks.0.attn.qkv_proj.weight"
+    weight = model.get_parameter(weight_name)
+    bias = model.get_parameter("condition_proj.bias")
+    weight.weight_loader = object()
+    expected = manifest["generated_tensors"][weight_name]
+    assert weight.is_meta and weight.dtype == torch.int8 and not weight.requires_grad
+    assert bias.is_meta and bias.dtype == torch.bfloat16 and bias.requires_grad
+
+    # CPU torch has no accelerator device selection or pinned host allocator.
+    original_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: original_empty(*a, **kw))
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _: None)
+    monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "0")
+    offload = _AscendVDNWeightOffloader(model, manifest, device, num_slots=2)
+    for _ in range(2):
+        try:
+            offload.activate()
+            loaded = model.get_parameter(weight_name)
+            assert not loaded.is_meta and not loaded.requires_grad
+            assert loaded.weight_loader is weight.weight_loader
+            torch.testing.assert_close(loaded, expected, rtol=0, atol=0)
+            loaded_bias = model.get_parameter("condition_proj.bias")
+            assert loaded_bias.requires_grad
+            torch.testing.assert_close(loaded_bias, torch.arange(4, dtype=torch.bfloat16), rtol=0, atol=0)
+        finally:
+            offload.deactivate()
+        assert model.get_parameter(weight_name) is weight
+        assert model.get_parameter("condition_proj.bias") is bias
+
+
 def test_streamed_adaln_projection_hits_across_two_rounds(monkeypatch) -> None:
     import vllm.distributed as parallel
 
@@ -590,6 +767,25 @@ def test_w8a8_projections_share_activation_without_using_legacy_fc1_weight(monke
     mlp.act_fn = lambda x: x
     torch.testing.assert_close(mlp(x), gated, rtol=0, atol=0)
     assert len(format_casts) == (0 if preconverted_nz else 4)
+
+
+def test_legacy_offline_streaming_resolves_without_sdk(tmp_path) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.vdnh3 import resolve_vdn_mindiesd
+
+    key = "minimax_h3_ascend_vdn_offload"
+    offload = dict(fused_weights_dir=tmp_path / "fused", w8a8_weights_dir=tmp_path / "int8")
+    config = SimpleNamespace(additional_config={key: offload})
+    assert resolve_vdn_mindiesd(config, None, lambda: None, dynamic_video=False) is None
+
+    config.additional_config["minimax_h3_vdn_runtime"] = {"weight_nz": True}
+    with pytest.raises(ValueError, match="minimax_h3_vdn_runtime options require"):
+        resolve_vdn_mindiesd(config, None, lambda: None, dynamic_video=False)
+
+    config.additional_config = {
+        key: dict(fused_weights_dir=offload["fused_weights_dir"], quantization="online_int8"),
+    }
+    with pytest.raises(ValueError, match="online INT8 weight streaming requires"):
+        resolve_vdn_mindiesd(config, None, lambda: None, dynamic_video=False)
 
 
 @pytest.fixture

@@ -420,9 +420,9 @@ def resolve_vdn_mindiesd(
     linear = additional.get(VDN_MINDIESD)
     runtime = MindIEVDNRuntimeConfig.from_additional_config(additional)
     offload = AscendVDNOffloadConfig.from_additional_config(additional)
-    if offload is not None and (runtime.weight_nz or runtime.qbmm_swiglu):
-        raise ValueError("NZ and fused SwiGLU currently require resident weights")
     if linear is None:
+        if offload is not None and offload.quantization == "online_int8":
+            raise ValueError(f"VDN online INT8 weight streaming requires {VDN_MINDIESD}='fla_npu'")
         if runtime != MindIEVDNRuntimeConfig():
             raise ValueError(f"minimax_h3_vdn_runtime options require {VDN_MINDIESD}")
         return None
