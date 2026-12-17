@@ -20,7 +20,11 @@ from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 
-from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size, get_sp_group
+from vllm_omni.diffusion.distributed.parallel_state import (
+    get_sequence_parallel_world_size,
+    get_sp_group,
+    get_sp_window_return_group,
+)
 
 from .minimax_h3_blocks import MINIMAX_H3_LASER_INPUT_SCALE, MiniMaxH3Attention, _vdn_requires_vdnh3_candidate
 from .vdnh3 import VDNConfig, _column, _replicated
@@ -92,7 +96,12 @@ def _sdk_parallel(sp_size: int) -> dict[str, Any] | None:
     """The resident TP and Ulysses process groups; an absent group means size one."""
     tp = get_tp_group().device_group if get_tensor_model_parallel_world_size() > 1 else None
     ulysses = get_sp_group().ulysses_group if sp_size > 1 else None
-    return None if tp is None and ulysses is None else dict(tp_group=tp, ulysses_group=ulysses)
+    if tp is None and ulysses is None:
+        return None
+    options = dict(tp_group=tp, ulysses_group=ulysses)
+    if ulysses is not None and (group := get_sp_window_return_group()) is not None:
+        options["window_return_group"] = group
+    return options
 
 
 @dataclass(frozen=True)
@@ -111,6 +120,8 @@ class MindIEVDN:
         cls, config: VDNConfig, arch: Any, *, linear_backend: str, spec: Any, dynamic_video: bool
     ) -> MindIEVDN:
         sp_size = get_sequence_parallel_world_size()
+        if arch.num_attention_heads % sp_size:
+            raise ValueError(f"VDN attention heads must be divisible by Ulysses SP size {sp_size}")
         return cls(
             config=sdk_config(config, arch),
             linear_backend=linear_backend,
