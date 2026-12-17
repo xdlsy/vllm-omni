@@ -301,7 +301,11 @@ def test_paged_options_reach_sdk_and_are_part_of_schedule(sdk, monkeypatch, dens
 def test_legacy_paging_is_frozen_and_explicit_layout_wins(sdk, monkeypatch):
     monkeypatch.delenv("VDN_G3_PAGED", raising=False)
     spec = SimpleNamespace(vdn_npu_provider="eagle_bsa")
-    assert install(resolve("torch", spec=spec), old_layer(spec)).window_kwargs == {}
+    layer = install(resolve("torch", spec=spec), old_layer(spec))
+    assert layer.window_kwargs == {"kv_layout": "contiguous", "dense_backend": "flash_attn"}
+    with monkeypatch.context() as legacy:
+        legacy.delattr(SDKLayer, "window_capabilities")
+        assert install(resolve("torch", spec=spec), old_layer(spec)).window_kwargs == {}
     monkeypatch.setenv("VDN_G3_PAGED", "1")
     monkeypatch.setenv("VDN_G3_DENSE_LASER", "1")
     contiguous = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_kv_layout="contiguous")
