@@ -312,8 +312,32 @@ def test_vdn_weight_streaming_requires_ascend_ref2va_sp8_tp1(tmp_path, monkeypat
         tmp_path, partition, parallel_config=SimpleNamespace(ulysses_degree=ulysses, tensor_parallel_size=tp)
     )
 
-    with pytest.raises(ValueError, match="requires native Ref2VA with SP8 and DiT TP1"):
+    with pytest.raises(ValueError, match="requires native Ref2VA with pure Ulysses SP8 and DiT TP1"):
         ckpt.check_serving_contract(partition=partition, od_config=config)
+
+
+@pytest.mark.parametrize(
+    "sdk,ulysses,ring,accepted",
+    [
+        ("fla_npu", 2, 1, True), ("fla_npu", 4, 1, True), ("fla_npu", 8, 1, True),
+        ("fla_npu", 1, 1, False), ("fla_npu", 3, 1, False), ("fla_npu", 2, 2, False),
+        (None, 4, 1, False), (None, 8, 1, True),
+    ],
+)
+def test_vdn_weight_streaming_ulysses_admission(tmp_path, monkeypatch, sdk, ulysses, ring, accepted):
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    config = _ascend_weight_streaming_config(
+        tmp_path,
+        additional={"minimax_h3_vdn_mindiesd": sdk} if sdk is not None else {},
+        parallel_config=SimpleNamespace(ulysses_degree=ulysses, ring_degree=ring),
+    )
+    if accepted:
+        ckpt.check_serving_contract(partition="ref2va", od_config=config)
+    else:
+        with pytest.raises(ValueError, match="pure Ulysses SP"):
+            ckpt.check_serving_contract(partition="ref2va", od_config=config)
 
 
 @pytest.mark.parametrize(

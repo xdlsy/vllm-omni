@@ -23,9 +23,14 @@ from .offload_manifest import CHECKPOINT_DTYPES
 def bind_parameter(module: nn.Module, name: str, storage: torch.Tensor) -> nn.Parameter:
     """Replace storage across meta/real devices, retaining vLLM loader metadata."""
     template = module.get_parameter(name)
-    parameter = template.__class__.__new__(template.__class__, storage)
+    parameter_type = type(template)
+    if storage.is_floating_point() or storage.is_complex():
+        parameter = parameter_type.__new__(parameter_type, storage)
+        parameter.requires_grad_(template.requires_grad)
+    else:
+        # nn.Parameter's default requests gradients even when the template is frozen.
+        parameter = nn.Parameter.__new__(parameter_type, storage, requires_grad=False)
     parameter.__dict__.update(template.__dict__)
-    parameter.requires_grad_(template.requires_grad)
     module.register_parameter(name, parameter)
     return parameter
 
@@ -126,6 +131,14 @@ class FileBackedBlockOffloader:
     def _convert_weight_layout(self, entry: dict, storage: torch.Tensor) -> None:
         """Apply an adapter's in-place layout conversion on the copy stream."""
 
+    def _prepare_prefetched_weights(self, block: dict, slot: int) -> None:
+        """Apply layout conversions while the copy stream owns the slot."""
+        for entry in block["parameters"]:
+            self._convert_weight_layout(entry, self._block_tensor(entry, slot))
+
+    def _prepared_block_tensor(self, entry: dict, slot: int) -> torch.Tensor:
+        return self._block_tensor(entry, slot)
+
     def _load_resident_tensors(self) -> None:
         assert self.copy_stream is not None
         copy_pending = False
@@ -216,8 +229,7 @@ class FileBackedBlockOffloader:
             if compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
             self.gpu_slots[slot][: source.numel()].copy_(source, non_blocking=True)
-            for entry in block["parameters"]:
-                self._convert_weight_layout(entry, self._block_tensor(entry, slot))
+            self._prepare_prefetched_weights(block, slot)
             ready.record(self.copy_stream)
         self.h2d_done[slot] = ready
         self.stats["blocks_read"] += 1
@@ -265,7 +277,7 @@ class FileBackedBlockOffloader:
         entries = self.blocks[index]["parameters"]
         try:
             for entry in entries:
-                self._bind_tensor(entry, self._block_tensor(entry, slot))
+                self._bind_tensor(entry, self._prepared_block_tensor(entry, slot))
             yield self.layers[index]
         finally:
             done = torch.Event(device=self.device)

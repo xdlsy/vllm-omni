@@ -11,6 +11,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from vllm_omni.diffusion.data import DiffusionCacheConfig
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 from vllm_omni.diffusion.models.minimax_h3.adaln_cache import (
@@ -242,6 +243,33 @@ def offload_model_config(monkeypatch):
     config.enforce_eager = True
     config.cache_config = {"minimax_h3_adaln_offload": True}
     return config
+
+
+@pytest.mark.parametrize("config_type", [dict, DiffusionCacheConfig.from_dict])
+@pytest.mark.parametrize("enabled", [None, False, True])
+@pytest.mark.parametrize("host_staging", [False, True])
+def test_streamed_vdn_adaln_cache_requires_opt_in(offload_model_config, config_type, enabled, host_staging):
+    config = offload_model_config
+    config.additional_config = {"minimax_h3_ascend_vdn_offload": {}}
+    options = {"minimax_h3_adaln_offload": True} if host_staging else {}
+    if enabled is not None:
+        options["minimax_h3_adaln_cache"] = enabled
+    config.cache_config = config_type(options)
+
+    with torch.device("meta"):
+        model = h3.MiniMaxH3DiTModel(config)
+
+    assert (model.adaln_cache.max_bytes > 0) is (enabled is True)
+    assert model.adaln_cache.offload_weights is host_staging
+
+
+@pytest.mark.parametrize("config_type", [dict, DiffusionCacheConfig.from_dict])
+def test_streamed_vdn_adaln_cache_rejects_non_boolean(offload_model_config, config_type):
+    config = offload_model_config
+    config.additional_config = {"minimax_h3_ascend_vdn_offload": {}}
+    config.cache_config = config_type({"minimax_h3_adaln_cache": "true"})
+    with pytest.raises(ValueError, match="minimax_h3_adaln_cache must be a boolean"):
+        h3.MiniMaxH3DiTModel(config)
 
 
 @pytest.fixture

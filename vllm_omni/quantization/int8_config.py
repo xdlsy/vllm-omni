@@ -46,6 +46,7 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization._copy_missing_attrs import (
     copy_missing_attrs as _copy_missing_attrs,
 )
+from vllm_omni.quantization.activation_cache import dynamic_int8_activation
 
 if current_omni_platform.is_npu():
     import torch_npu
@@ -539,12 +540,14 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         ori_shape = x.shape
         ori_dtype = x.dtype
 
-        x = x.reshape(-1, ori_shape[-1])
-        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
+        quantized_x, pertoken_scale = dynamic_int8_activation(x, torch_npu.npu_dynamic_quant)
 
+        weight = layer.weight
+        if getattr(weight, "_vdn_pretransposed_fc1", False):
+            weight = weight.contiguous()
         output = torch_npu.npu_quant_matmul(
             quantized_x,
-            layer.weight,
+            weight,
             layer.weight_scale,
             bias=bias,
             pertoken_scale=pertoken_scale,
@@ -588,6 +591,12 @@ class Int8OnlineLinearMethod(LazyWeightMixin, Int8LinearMethod):
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True
+
+
+def quantize_npu_int8_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert [out, in] weights to [in, out] INT8 and FP32 output-channel scales."""
+    qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
+    return qweight.t().contiguous(), weight_scale.reshape(-1).float()
 
 
 class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):

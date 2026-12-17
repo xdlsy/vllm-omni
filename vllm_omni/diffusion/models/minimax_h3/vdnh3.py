@@ -58,7 +58,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-from .ascend_vdn_config import AscendVDNOffloadConfig
+from .ascend_vdn_config import AscendVDNOffloadConfig, MindIEVDNRuntimeConfig
 from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
@@ -312,11 +312,19 @@ class VDNCheckpoint:
         additional = getattr(od_config, "additional_config", None) or {}
         weight_streaming = AscendVDNOffloadConfig.from_additional_config(additional)
         if weight_streaming is not None:
+            supported_sp = (2, 4, 8) if additional.get(VDN_MINDIESD) == "fla_npu" else (8,)
             tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
             if not (
-                partition == "ref2va" and current_omni_platform.is_npu() and pure_ulysses and ulysses == 8 and tp == 1
+                partition == "ref2va"
+                and current_omni_platform.is_npu()
+                and pure_ulysses
+                and ulysses in supported_sp
+                and tp == 1
             ):
-                raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+                sizes = "/".join(map(str, supported_sp))
+                raise ValueError(
+                    f"Ascend VDN weight streaming requires native Ref2VA with pure Ulysses SP{sizes} and DiT TP1"
+                )
             if (
                 getattr(parallel, "ulysses_mode", "strict") != "strict"
                 or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
@@ -406,7 +414,13 @@ def resolve_vdn_mindiesd(
     """
     additional = getattr(od_config, "additional_config", None) or {}
     linear = additional.get(VDN_MINDIESD)
+    runtime = MindIEVDNRuntimeConfig.from_additional_config(additional)
+    offload = AscendVDNOffloadConfig.from_additional_config(additional)
     if linear is None:
+        if offload is not None and offload.quantization == "online_int8":
+            raise ValueError(f"VDN online INT8 weight streaming requires {VDN_MINDIESD}='fla_npu'")
+        if runtime != MindIEVDNRuntimeConfig():
+            raise ValueError(f"minimax_h3_vdn_runtime options require {VDN_MINDIESD}")
         return None
     if linear not in VDN_LINEAR_BACKENDS:
         raise ValueError(f"{VDN_MINDIESD} must be one of {VDN_LINEAR_BACKENDS}, got {linear!r}")
@@ -414,7 +428,7 @@ def resolve_vdn_mindiesd(
         raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
     if linear == "fla_npu" and not current_omni_platform.is_npu():
         raise ValueError(f"{VDN_MINDIESD}='fla_npu' requires an Ascend NPU")
-    if linear != "fla_npu" and (dynamic_video or AscendVDNOffloadConfig.from_additional_config(additional)):
+    if linear != "fla_npu" and (dynamic_video or offload is not None):
         raise ValueError(f"minimax_h3_vdn_dynamic_video and Ascend VDN weight streaming need {VDN_MINDIESD}='fla_npu'")
     try:
         from .vdn_mindiesd import MindIEVDN
@@ -428,6 +442,7 @@ def resolve_vdn_mindiesd(
         linear_backend=linear,
         spec=_resolve_dit_attention_spec(od_config),
         dynamic_video=dynamic_video,
+        runtime=runtime,
     )
 
 

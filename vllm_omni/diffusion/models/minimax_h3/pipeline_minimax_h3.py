@@ -1441,6 +1441,14 @@ class MiniMaxH3Pipeline(
         )
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
+        vdn_streaming = self._ascend_vdn_offload
+        if vdn_streaming is not None and vdn_streaming.quantization == "online_int8":
+            from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+            if od_config.quantization_config is not None:
+                raise ValueError("VDN online INT8 streaming owns the transformer's quantization configuration")
+            transformer_quant_config = DiffusionInt8Config(activation_scheme="dynamic")
+            transformer_quant_config.vdn_streamed_projections_only = True
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
             from .checkpoint_quantization import fasth3_fp8_config
 
@@ -1528,6 +1536,12 @@ class MiniMaxH3Pipeline(
                     self.transformer.enable_vdn(vdn_config)
                 else:
                     self.transformer.enable_vdn(vdn_config, sdk=vdn_sdk)
+                    if self._ascend_vdn_offload is None:
+                        if (vdn_sdk.options.weight_nz or vdn_sdk.options.qbmm_swiglu) and self.device.type != "npu":
+                            raise ValueError("VDN NZ weights and quantized SwiGLU require an Ascend device")
+                        self._convert_resident_vdn_weights_nz = vdn_sdk.options.weight_nz
+                        for block in self.transformer.blocks:
+                            block.mlp.qbmm_swiglu_enabled = vdn_sdk.options.qbmm_swiglu
 
             if self._ascend_vdn_offload is not None:
                 from .ascend_vdn_offload import install_ascend_vdn_offload
@@ -1542,6 +1556,8 @@ class MiniMaxH3Pipeline(
                         fused_weights_dir=offload.fused_weights_dir,
                         w8a8_weights_dir=offload.w8a8_weights_dir,
                         num_slots=offload.num_slots,
+                        weight_nz=vdn_sdk is not None and vdn_sdk.options.weight_nz,
+                        qbmm_swiglu=vdn_sdk is not None and vdn_sdk.options.qbmm_swiglu,
                     )
                 self._file_backed_weight_names = {f"transformer.{name}" for name in names}
                 self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
@@ -1845,6 +1861,13 @@ class MiniMaxH3Pipeline(
             # staging snapshots before the next model allocates its weights.
             gc.collect()
             self._release_stage_cache()
+
+    def postprocess_loaded_weights(self) -> None:
+        """Convert resident VDN linear weights after quantization postprocessing."""
+        if getattr(self, "_convert_resident_vdn_weights_nz", False):
+            from .ascend_vdn_offload.quantized_projection import convert_resident_weights_nz
+
+            convert_resident_weights_nz(self.transformer)
 
     def load_weights(
         self,

@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import weakref
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
@@ -46,6 +47,8 @@ class ExactProjectionCache:
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: str | None = None
         self.hits = self.misses = 0
+        self.miss_reasons: Counter[str] = Counter()
+        self.store_rejections = 0
 
     def clear(self) -> None:
         self._entries.clear()
@@ -108,6 +111,8 @@ class ExactProjectionCache:
         module: nn.Module,
         embedding: torch.Tensor,
         compute: Callable[[], torch.Tensor],
+        *,
+        stable_signature: tuple[Any, ...] | None = None,
     ) -> torch.Tensor:
         if (
             torch.is_grad_enabled()
@@ -119,18 +124,21 @@ class ExactProjectionCache:
             return compute()
         key = self._key, name, self._numerical_settings(embedding.device.type)
         signature: tuple[Any, ...] | None
+        reason = "unversioned"
         try:
-            signature = self._signature(module)
+            signature = self._signature(module) if stable_signature is None else stable_signature
             if self._has_forward_hooks(module):
                 # A linear hook may mutate weights or transform the output;
                 # executing it only on misses would change its semantics.
                 signature = None
+                reason = "hook"
         except RuntimeError:
             # Inference tensors without version counters cannot establish that
             # weights stayed unchanged. Still participate in the TP vote.
             signature = None
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
+        local_hit = hit
         from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 
         world_size = get_tensor_model_parallel_world_size()
@@ -142,6 +150,11 @@ class ExactProjectionCache:
             self.hits += 1
             return cached[1]
         self.misses += 1
+        if local_hit:
+            reason = "tp_peer"
+        elif signature is not None:
+            reason = "absent" if cached is None else "signature_changed"
+        self.miss_reasons[reason] += 1
         value = (
             self._lookup_precomputed(name, embedding, signature) if world_size == 1 and signature is not None else None
         )
@@ -167,6 +180,8 @@ class ExactProjectionCache:
             # Own the cached storage even if a provider returns workspace views.
             self._entries[key] = (signature, value.detach().clone(), size)
             self._bytes += size
+        elif signature is not None:
+            self.store_rejections += 1
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         """Return a validated TP1 projection, or None to execute the original.

@@ -48,9 +48,16 @@ PAYLOAD_NAMES = frozenset({"plan_timesteps", "plan_lengths", "time_embeddings", 
 class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
     """Exact projection caching with optional H3 schedule-bound sidecar results."""
 
-    def __init__(self, *, max_bytes: int = 256 * 1024**2, offload_weights: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        max_bytes: int = 256 * 1024**2,
+        offload_weights: bool = False,
+        prepare_offload_signature: bool = False,
+    ) -> None:
         super().__init__(max_bytes=max_bytes)
         self.offload_weights = offload_weights
+        self.prepare_offload_signature = prepare_offload_signature
         self.sidecar: MiniMaxH3AdalnCache | None = None
         self._sidecar_signatures: dict[str, Any] = {}
         self._sidecar_plan: int | None = None
