@@ -957,10 +957,13 @@ class MiniMaxH3DiTModel(nn.Module):
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
         cache_config = getattr(od_config, "cache_config", {})
+        additional_config = getattr(od_config, "additional_config", None) or {}
+        vdn_offload = "minimax_h3_ascend_vdn_offload" in additional_config
+        default_cache_enabled = not vdn_offload
         enabled = (
-            cache_config.get("minimax_h3_adaln_cache", True)
+            cache_config.get("minimax_h3_adaln_cache", default_cache_enabled)
             if isinstance(cache_config, Mapping)
-            else getattr(cache_config, "minimax_h3_adaln_cache", True)
+            else getattr(cache_config, "minimax_h3_adaln_cache", default_cache_enabled)
         )
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
@@ -973,9 +976,7 @@ class MiniMaxH3DiTModel(nn.Module):
             raise ValueError("minimax_h3_adaln_cache_mb must be a nonnegative integer")
         cache_active = enabled and cache_mb > 0
         offload = resolve_offload(od_config)
-        additional_config = getattr(od_config, "additional_config", None) or {}
         file_backed = additional_config.get("minimax_h3_file_backed_offload")
-        vdn_offload = "minimax_h3_ascend_vdn_offload" in additional_config
         conflicting_offload = (
             file_backed is True
             or vdn_offload
@@ -1028,7 +1029,7 @@ class MiniMaxH3DiTModel(nn.Module):
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
-            if quant_config is not None:
+            if quant_config is not None and not vdn_offload:
                 raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
             parallel = od_config.parallel_config
             hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")
@@ -1047,7 +1048,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 and getattr(parallel, "data_parallel_size", 1) == 1
                 and hwr_mode == "disabled"
             )
-            if conflicting_offload and not compatible_dlo:
+            if conflicting_offload and not (compatible_dlo or vdn_offload):
                 raise ValueError(
                     "MiniMax H3 AdaLN offload cannot be combined with DiT offload "
                     "or HSDP outside native H3-Image CUDA TP1/TP2 rank-local DLO "
@@ -1055,10 +1056,18 @@ class MiniMaxH3DiTModel(nn.Module):
                     "and host_weight_runtime_mode='disabled'"
                 )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
+        vdn_adaln_offload = vdn_offload and offload_adaln
+        explicit_budget = (
+            "minimax_h3_adaln_cache_mb" in cache_config
+            if isinstance(cache_config, Mapping)
+            else hasattr(cache_config, "minimax_h3_adaln_cache_mb")
+        )
+        adaln_cache_mib = 320 if vdn_adaln_offload and not explicit_budget else cache_mb
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
-            max_bytes=cache_mb * 1024**2 if enabled and not vdn_offload else 0,
+            max_bytes=adaln_cache_mib * 1024**2 if enabled else 0,
             offload_weights=offload_adaln,
             online_checkpoint=online_adaln,
+            prepare_offload_signature=vdn_adaln_offload,
         )
         self.od_config = od_config
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
@@ -1165,7 +1174,7 @@ class MiniMaxH3DiTModel(nn.Module):
             )
         self.final_layer = MiniMaxH3FinalLayer(
             arch,
-            quant_config,
+            None if vdn_offload else quant_config,
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )

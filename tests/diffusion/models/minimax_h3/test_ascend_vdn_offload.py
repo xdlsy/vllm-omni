@@ -188,3 +188,100 @@ def test_ascend_host_cache_keeps_bitwise_payload_across_device_parking(tmp_path,
     assert reads == [0, 1]
     offload.deactivate()
     assert not offload._host_cache
+
+
+def test_shortconv_immutable_cache_scope_and_device_parking(tmp_path, monkeypatch):
+    from math import prod
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _AscendVDNWeightOffloader
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.checkpoint import _partition_weights
+
+    class ShortConv(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.active = False
+            self.slot_clears = 0
+            self.full_clears = 0
+
+        @contextmanager
+        def frozen_frontend_scope(self, source):
+            self.active = True
+            try:
+                yield
+            finally:
+                self.active = False
+
+        def frozen_frontend_counts(self):
+            return 0, 0
+
+        def clear_slot_frontend_cache(self):
+            assert not self.active
+            self.slot_clears += 1
+
+        def clear_frontend_cache(self):
+            self.full_clears += 1
+
+    model = nn.Module()
+    model.arch = SimpleNamespace()
+    block = nn.Module()
+    model.blocks = nn.ModuleList([block])
+    block.attn = nn.Module()
+    block.attn.sp_size = 8
+    block.attn.options = SimpleNamespace(linear_backend="fla_npu")
+    block.attn.vdn = nn.Module()
+    block.attn.vdn.linear_attention = nn.Module()
+    conv = ShortConv()
+    block.attn.vdn.linear_attention.short_conv = conv
+    sources = {}
+    for target in ("k", "v"):
+        for layout, shape in (("sp", (7168, 1, 5, 5)), ("tm", (7168, 1, 5))):
+            weight = torch.empty(shape, dtype=torch.bfloat16, device="meta")
+            param = nn.Module()
+            param.register_parameter("weight", nn.Parameter(weight, requires_grad=False))
+            name = f"{target}_{layout}"
+            conv.add_module(name, param)
+            path = f"blocks.0.attn.vdn.linear_attention.short_conv.{name}.weight"
+            sources[path] = dict(shape=list(shape), dtype="BF16", bytes=2 * prod(shape))
+    blocks, resident, _, _ = _partition_weights(
+        1, dict(model.named_parameters()), {}, sources, offload_adaln=False
+    )
+    entries = blocks[0]["parameters"]
+    manifest = dict(blocks=blocks, model_path=tmp_path, resident_tensors=resident)
+    offload = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=3)
+    offload._host_cache = [torch.zeros(1)]
+    assert offload._find_frozen_shortconvs() == {}
+    offload.device = SimpleNamespace(type="npu")
+    assert offload._find_frozen_shortconvs() == {0: conv}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(conv, "clear_slot_frontend_cache", None)
+        assert offload._find_frozen_shortconvs() == {}
+    source = entries[0]["sources"][0]
+    source["generated_key"] = "changed_source"
+    assert offload._find_frozen_shortconvs() == {}
+    del source["generated_key"]
+
+    @contextmanager
+    def staged_layer(loader, index):
+        try:
+            yield loader.layers[index]
+        finally:
+            loader._restore_offloaded_tensors(entries)
+
+    monkeypatch.setattr(FileBackedBlockOffloader, "layer", staged_layer)
+    offload._frozen_shortconvs = offload._find_frozen_shortconvs()
+    source_token = offload._shortconv_source
+    with pytest.raises(RuntimeError, match="test failure"), offload.layer(0):
+        assert conv.active
+        raise RuntimeError("test failure")
+    assert not conv.active
+    assert conv.slot_clears == 1
+
+    offload.park_device()
+    assert conv.full_clears == 0
+    assert offload._frozen_shortconvs == {0: conv}
+    offload.deactivate()
+    assert conv.full_clears == 1
+    assert source_token is not offload._shortconv_source
+    assert not offload._host_cache
+    assert not offload._frozen_shortconvs
