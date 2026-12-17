@@ -682,6 +682,8 @@ class MiniMaxH3Attention(nn.Module):
 
 
 class MiniMaxH3MLP(nn.Module):
+    qbmm_swiglu_enabled: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -713,11 +715,17 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
-            hidden = fc1_swiglu(x, self.fc1.weight)
-        else:
-            hidden, _ = self.fc1(x)
-            hidden = self.act_fn(hidden)
+        hidden = None
+        if self.qbmm_swiglu_enabled:
+            from .ascend_vdn_offload.quantized_projection import try_qbmm_swiglu
+
+            hidden = try_qbmm_swiglu(self.fc1, x)
+        if hidden is None:
+            if self._fuse_fc1_swiglu(x):
+                hidden = fc1_swiglu(x, self.fc1.weight)
+            else:
+                hidden, _ = self.fc1(x)
+                hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
 
