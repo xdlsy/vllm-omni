@@ -12,6 +12,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.quantization.activation_cache import dynamic_int8_activation, reuse_dynamic_int8
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -63,6 +64,30 @@ def test_activation_cache_restores_context_after_nested_failure() -> None:
             assert dynamic_int8_activation(x, quantize) is cached
         assert dynamic_int8_activation(x, quantize) is not cached
     assert len(calls) == 3
+
+
+def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypatch) -> None:
+    import vllm.distributed as parallel
+
+    monkeypatch.setattr(parallel, "get_tensor_model_parallel_world_size", lambda: 1)
+    cache = ExactProjectionCache(max_bytes=1024)
+    linear = nn.Linear(5, 3, dtype=torch.bfloat16)
+    weight = linear.weight.detach().clone()
+    time = torch.arange(5, dtype=torch.bfloat16).view(1, 5)
+    with torch.no_grad():
+        expected = linear(time)
+        cache.prepare(time)
+        identity = object()
+        first = cache.project("layer0", linear, time, lambda: linear(time), stable_signature=(identity,))
+        linear.weight = nn.Parameter(weight.clone())
+        cached = cache.project("layer0", linear, time, lambda: linear(time), stable_signature=(identity,))
+        assert torch.equal(expected, first) and torch.equal(expected, cached)
+        assert cache.hits == 1
+        linear.weight = nn.Parameter((weight + 1).clone())
+        reloaded = cache.project("layer0", linear, time, lambda: linear(time), stable_signature=(object(),))
+        assert torch.equal(reloaded, linear(time))
+        assert not torch.equal(reloaded, cached)
+        assert cache.misses == 2
 
 
 def test_mlp_fused_route_consumes_fc1_once_and_keeps_fc2(monkeypatch) -> None:
@@ -380,3 +405,27 @@ def test_qbmm_dispatch_preserves_scales_for_nz(
     assert torch.equal(actual, expected.reshape(2, 3, 2))
     assert launches == [use_nz]
     assert projection.try_qbmm_swiglu(layer, raw) is None
+
+
+@torch.no_grad()
+def test_projection_cache_explains_cold_warm_invalidation_and_budget(monkeypatch) -> None:
+    import vllm.distributed as parallel
+
+    monkeypatch.setattr(parallel, "get_tensor_model_parallel_world_size", lambda: 1)
+    cache = ExactProjectionCache(max_bytes=8)
+    layer = nn.Linear(2, 2, bias=False)
+    x = torch.ones(1, 2)
+    cache.prepare(x)
+    for name in ("first", "second", "first"):
+        cache.project(name, layer, x, lambda: layer(x))
+    assert cache.hits == 1 and cache.miss_reasons == {"absent": 2}
+    assert cache.store_rejections == 1
+    layer.weight.add_(1)
+    cache.project("first", layer, x, lambda: layer(x))
+    with layer.register_forward_hook(lambda *_: None):
+        cache.project("first", layer, x, lambda: layer(x))
+    with torch.inference_mode():
+        unversioned = nn.Linear(2, 2)
+        cache.project("third", unversioned, x, lambda: unversioned(x))
+    assert cache.miss_reasons == {"absent": 2, "signature_changed": 1, "hook": 1, "unversioned": 1}
+    assert sum(cache.miss_reasons.values()) == cache.misses
