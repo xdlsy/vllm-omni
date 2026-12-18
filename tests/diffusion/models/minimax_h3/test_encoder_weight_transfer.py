@@ -152,7 +152,8 @@ def test_sequential_stager_owns_encoder_load_and_release(mocker, encoder, fail):
                 pipeline._encode_text_hidden(torch.arange(2), {})
         else:
             assert pipeline._encode_text_hidden(torch.arange(2), {}) is hidden
-    assert stager.method_calls == [mocker.call.load(), mocker.call.offload()] * 2
+    offload = mocker.call.offload(force_cache_release=True) if fail else mocker.call.offload()
+    assert stager.method_calls == [mocker.call.load(), offload] * 2
     assert encode.call_args.kwargs["return_on_device"] is True
     assert all(call.args[0] is not encoder for call in moves.call_args_list)
     pipeline.disable_omni_model_cpu_offload()

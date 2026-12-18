@@ -336,7 +336,10 @@ def sequential_offload_component(module: nn.Module) -> Iterator[None]:
     except BaseException:
         try:
             if hook.offload_after_context:
-                hook._to_cpu(module)
+                if hook._stager is not None:
+                    hook._stager.offload(force_cache_release=True)
+                else:
+                    hook._to_cpu(module)
         except Exception:
             logger.exception("Failed to release %s after component failure", module.__class__.__name__)
         raise

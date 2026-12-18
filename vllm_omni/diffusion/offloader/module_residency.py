@@ -574,7 +574,7 @@ class PinnedModuleStager:
             self._cleanup_failed_load()
             raise
 
-    def offload(self) -> None:
+    def offload(self, *, force_cache_release: bool = False) -> None:
         if not self.loaded:
             return
 
@@ -591,7 +591,7 @@ class PinnedModuleStager:
         if not self.retain_device_storage:
             self._device_storages.clear()
         self.loaded = False
-        self._release_cache()
+        self._release_cache(force=force_cache_release)
 
 
 __all__ = ["BoundedAllocatorCache", "PinnedModuleStager"]
