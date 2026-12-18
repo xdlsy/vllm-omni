@@ -179,6 +179,12 @@ vllm serve "${MODEL}" \
 
 Notes:
 
+- When offloading the local text encoder, set
+  `--additional-config '{"encoder_weight_transfer":true}'` (default: `false`)
+  to reuse packed CPU masters and release NPU weights without copying them
+  back to CPU. Model-level offload packs the entire encoder. Layerwise and
+  distributed layerwise offload pack only non-block weights and leave the
+  blocks under their existing hooks. Resident encoders are unchanged.
 - The MiniMax-H3 encoder's object payloads no longer cross HCCL: they travel
   over the gloo CPU group (issue #10645). Automatic NPU-side socket port
   allocation (`HCCL_NPU_SOCKET_PORT_RANGE=auto`) was observed to make the
