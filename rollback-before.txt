@@ -1,0 +1,12 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+_____________ test_staging_failure_restores_dit_and_removes_hooks ______________
+tests/diffusion/models/minimax_h3/test_encoder_weight_transfer.py:226: in test_staging_failure_restores_dit_and_removes_hooks
+    assert weight.data is original
+E   AssertionError: assert <Mock name='mock.data.to()' id='281469709488528'> is <Mock name='mock.data' id='281469787401984'>
+E    +  where <Mock name='mock.data.to()' id='281469709488528'> = <Mock id='281469709488432'>.data
+------------------------------ Captured log call -------------------------------
+WARNING  vllm_omni.diffusion.offloader.module_collector:module_collector.py:115 Pipeline declares 'transformers_ref' as offloadable but the attribute does not exist or is None
+=========================== short test summary info ============================
+FAILED tests/diffusion/models/minimax_h3/test_encoder_weight_transfer.py::test_staging_failure_restores_dit_and_removes_hooks
+1 failed, 29 deselected, 20 warnings in 12.14s
