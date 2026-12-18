@@ -1343,7 +1343,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             if stager is None:
                 hooks = getattr(self, "_omni_layerwise_hooks", ())
                 pin_memory = bool(getattr(hooks[0], "pin_memory", True)) if hooks else True
-                # Block hooks own the streamed layers. Only pack the remaining weights.
                 cache = getattr(self, "_omni_component_cache", None)
                 if self.pack_non_block_weights and cache is None:
                     cache = BoundedAllocatorCache(self.device_target)
