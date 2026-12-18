@@ -1,0 +1,7 @@
+E   AssertionError: Expected 'release_if_needed' to be called once. Called 0 times.
+E   AssertionError: Expected 'release_if_needed' to be called once. Called 0 times.
+E   AssertionError: Expected 'release_if_needed' to be called once. Called 0 times.
+FAILED tests/diffusion/models/minimax_h3/test_encoder_weight_transfer.py::test_layerwise_failure_flushes_encoder_cache_and_preserves_error[encode]
+FAILED tests/diffusion/models/minimax_h3/test_encoder_weight_transfer.py::test_layerwise_failure_flushes_encoder_cache_and_preserves_error[offload]
+FAILED tests/diffusion/models/minimax_h3/test_encoder_weight_transfer.py::test_layerwise_failure_flushes_encoder_cache_and_preserves_error[both]
+3 failed, 30 deselected, 18 warnings in 12.12s
