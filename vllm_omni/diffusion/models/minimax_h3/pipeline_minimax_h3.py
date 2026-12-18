@@ -1779,7 +1779,6 @@ class MiniMaxH3Pipeline(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
                 )
-            self.text_encoder.pack_non_block_weights = self._encoder_weight_transfer
             if rank < text_encoder_tp_size:
                 self.weights_sources.append(
                     DiffusersPipelineLoader.ComponentSource(
@@ -2408,6 +2407,9 @@ class MiniMaxH3Pipeline(
         if sequential and not self._encoder_weight_transfer:
             return self.text_encoder(input_ids, **encode_kwargs)
         if sequential or self._uses_manual_component_offload(self.text_encoder):
+            if not sequential and self._encoder_weight_transfer and self._dlo_component_cache is None:
+                self._dlo_component_cache = BoundedAllocatorCache(self.device)
+                self.text_encoder.set_omni_component_cache(self._dlo_component_cache)
             with self._component_on_device(self.text_encoder):
                 return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 

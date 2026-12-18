@@ -111,7 +111,6 @@ def test_prepare_stages_all_weights_without_device_retention(mocker, encoder):
         pin_memory=False,
         cache_retention=cache,
         retain_device_storage=False,
-        pack_by_dtype=True,
     )
 
 
@@ -160,7 +159,7 @@ def test_sequential_stager_owns_encoder_load_and_release(mocker, encoder, fail):
     assert encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is None
 
 
-def test_default_layerwise_staging_preserves_unpacked_policy(mocker, encoder):
+def test_default_layerwise_staging_does_not_retain_cache(mocker, encoder):
     encoder._omni_layerwise_enabled = True
     encoder._omni_layerwise_hooks = []
     factory = mocker.patch.object(encoder_module, "BoundedAllocatorCache")
@@ -168,31 +167,35 @@ def test_default_layerwise_staging_preserves_unpacked_policy(mocker, encoder):
     encoder.load_to_device()
     factory.assert_not_called()
     assert stager.call_args.kwargs.get("cache_retention") is None
-    assert not stager.call_args.kwargs.get("pack_by_dtype", False)
     stager.return_value.load.assert_called_once_with()
 
 
 @pytest.mark.parametrize("shared_cache", [False, True])
-def test_packed_layerwise_staging_excludes_blocks_and_reuses_cache(mocker, encoder, shared_cache):
+def test_layerwise_staging_excludes_blocks_and_reuses_cache(mocker, encoder, shared_cache):
     encoder._omni_layerwise_enabled = True
     hook = mocker.Mock(pin_memory=False)
     encoder._omni_layerwise_hooks = [hook]
-    encoder.pack_non_block_weights = True
-    factory = mocker.patch.object(encoder_module, "BoundedAllocatorCache")
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = encoder.device_target
+    pipeline.text_encoder = encoder
+    pipeline._encoder_weight_transfer = True
+    mocker.patch.object(pipeline, "_uses_manual_component_offload", return_value=True)
+    mocker.patch.object(encoder, "encode_ids")
+    factory = mocker.patch.object(pipeline_minimax_h3, "BoundedAllocatorCache")
     cache = mocker.Mock() if shared_cache else factory.return_value
+    pipeline._dlo_component_cache = cache if shared_cache else None
     if shared_cache:
         encoder.set_omni_component_cache(cache)
     stager = mocker.patch.object(encoder_module, "PinnedModuleStager")
     for _ in range(2):
-        encoder.load_to_device()
-        encoder.offload_to_cpu()
+        pipeline._encode_text_hidden(torch.arange(2), {})
     assert factory.call_count == int(not shared_cache)
     stager.assert_called_once_with(
         [encoder.vision.patch_embed, encoder.text_model.embed_tokens],
         encoder.device_target,
         pin_memory=False,
         cache_retention=cache,
-        pack_by_dtype=True,
     )
     assert stager.return_value.method_calls == [mocker.call.load(), mocker.call.offload()] * 2
     assert hook.offload_layer.call_count == 2
@@ -227,3 +230,35 @@ def test_staging_failure_restores_dit_and_removes_hooks(mocker, encoder):
     host.to.assert_called_once_with(original.device)
     for module in (pipeline.transformer, encoder, pipeline.video_vae, pipeline.audio_vae):
         assert module._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is None
+
+
+@pytest.mark.parametrize("failure", ["encode", "offload", "both"])
+def test_layerwise_failure_flushes_encoder_cache_and_preserves_error(mocker, encoder, failure):
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = encoder.device_target
+    pipeline.text_encoder = encoder
+    pipeline._encoder_weight_transfer = True
+    pipeline._dlo_component_cache = None
+    encoder._omni_layerwise_enabled = True
+    encoder._omni_layerwise_hooks = []
+    mocker.patch.object(pipeline, "_uses_manual_component_offload", return_value=True)
+    cache = mocker.patch.object(pipeline_minimax_h3, "BoundedAllocatorCache").return_value
+    stager = mocker.patch.object(encoder_module, "PinnedModuleStager")
+    encode = mocker.patch.object(encoder, "encode_ids")
+    encode_error = RuntimeError("encode failed")
+    offload_error = RuntimeError("offload failed")
+    if failure != "offload":
+        encode.side_effect = encode_error
+    if failure != "encode":
+        stager.return_value.offload.side_effect = offload_error
+    with pytest.raises(RuntimeError) as error:
+        pipeline._encode_text_hidden(torch.arange(2), {})
+    assert error.value is (offload_error if failure == "offload" else encode_error)
+    assert stager.call_args.kwargs["cache_retention"] is cache
+    cache.release_if_needed.assert_called_once_with(force=True)
+    encode.side_effect = None
+    stager.return_value.offload.side_effect = None
+    pipeline._encode_text_hidden(torch.arange(2), {})
+    assert stager.call_count == 1
+    assert cache.release_if_needed.call_count == 1

@@ -1302,14 +1302,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
         return loaded
 
-    pack_non_block_weights: bool = False
-
     def prepare_weight_offload(self, *, pin_memory: bool) -> PinnedModuleStager | None:
         """Build CPU masters for the whole-component sequential offload hook.
 
-        Packing reduces H2D transfers; offload discards live device weights
-        without D2H copies. The bounded cache retains reusable allocator
-        blocks, not live device tensors.
+        Offload restores the CPU weights without D2H copies. Only reusable
+        allocator blocks remain cached after device tensors are released.
         """
         if not self.is_loaded or self.device_target.type != "npu":
             return None
@@ -1324,7 +1321,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             pin_memory=pin_memory,
             cache_retention=BoundedAllocatorCache(self.device_target),
             retain_device_storage=False,
-            pack_by_dtype=True,
         )
 
     def enable_block_offload(self, root: str | Path, *, num_slots: int = 3) -> Qwen3VLBlockOffloader:
@@ -1343,16 +1339,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             if stager is None:
                 hooks = getattr(self, "_omni_layerwise_hooks", ())
                 pin_memory = bool(getattr(hooks[0], "pin_memory", True)) if hooks else True
-                cache = getattr(self, "_omni_component_cache", None)
-                if self.pack_non_block_weights and cache is None:
-                    cache = BoundedAllocatorCache(self.device_target)
-                    self._omni_component_cache = cache
                 stager = PinnedModuleStager(
                     self._omni_non_block_modules(),
                     self.device_target,
                     pin_memory=pin_memory,
-                    cache_retention=cache,
-                    pack_by_dtype=self.pack_non_block_weights,
+                    cache_retention=getattr(self, "_omni_component_cache", None),
                 )
                 self._omni_non_block_stager = stager
             stager.load()
