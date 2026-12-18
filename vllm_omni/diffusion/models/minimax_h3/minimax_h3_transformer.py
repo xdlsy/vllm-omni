@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .dit_replay import DiTReplay
     from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
@@ -805,6 +806,7 @@ class MiniMaxH3DiTModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
+    dit_replay: DiTReplay | None = None
 
     @property
     def inductor_compile_options(self) -> dict[str, bool]:
