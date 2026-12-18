@@ -179,6 +179,20 @@ vllm serve "${MODEL}" \
 
 Notes:
 
+- When offloading the local text encoder, set
+  `--additional-config '{"encoder_weight_transfer":true}'` (default: `false`)
+  to reuse bounded NPU allocator cache. Model-level offload keeps immutable
+  CPU weights so unloading the encoder avoids a device-to-host copy.
+  Layerwise offload applies the cache to non-block weights and leaves block
+  hooks unchanged. Distributed layerwise offload already shares this cache.
+  Resident encoders are unchanged.
+  With model-level offload, each encoder rank prepares its CPU weights once
+  during offload setup, after the initial DiT offload when selected. Budget
+  host RAM for one copy of that rank's encoder weights throughout the
+  pipeline lifetime, including while the encoder is on the NPU. With CPU
+  pinning enabled, this storage uses page-locked RAM. Allow extra headroom
+  for temporary copies during initialization. The required size depends on
+  the checkpoint, dtype and text encoder TP degree.
 - The MiniMax-H3 encoder's object payloads no longer cross HCCL: they travel
   over the gloo CPU group (issue #10645). Automatic NPU-side socket port
   allocation (`HCCL_NPU_SOCKET_PORT_RANGE=auto`) was observed to make the

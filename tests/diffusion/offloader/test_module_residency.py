@@ -13,6 +13,10 @@ from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
 )
+from vllm_omni.diffusion.offloader.sequential_backend import (
+    apply_sequential_offload,
+    sequential_offload_component,
+)
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
@@ -347,3 +351,37 @@ def test_npu_allocator_cache_forced_release_does_not_query_telemetry(patched_run
     empty_cache.assert_called_once_with()
     for query in generic_telemetry:
         query.assert_not_called()
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_sequential_encode_forces_cache_release_before_retry(patched_runtime, mocker, cleanup_fails):
+    device = torch.device("cpu")
+    encoder = nn.Linear(2, 2)
+    cache = mocker.Mock(spec=BoundedAllocatorCache)
+    stager = PinnedModuleStager(encoder, device, pin_memory=False, cache_retention=cache)
+    master = encoder.weight.data_ptr()
+    mocker.patch.object(residency_module.current_omni_platform, "get_free_memory", return_value=0)
+    apply_sequential_offload(
+        dit_modules=[nn.Linear(2, 2)],
+        encoder_modules=[encoder],
+        device=device,
+        pin_memory=False,
+        encoder_stager_factories={encoder: lambda: stager},
+    )
+    if cleanup_fails:
+        cache.release_if_needed.side_effect = RuntimeError("cache release failed")
+    failure = RuntimeError("encode failed")
+    with pytest.raises(RuntimeError) as error:
+        with sequential_offload_component(encoder):
+            assert stager.loaded
+            raise failure
+    assert error.value is failure
+    assert not stager.loaded
+    assert encoder.weight.data_ptr() == master
+    cache.release_if_needed.assert_called_once_with(force=True)
+
+    cache.release_if_needed.reset_mock(side_effect=True)
+    with sequential_offload_component(encoder):
+        assert stager.loaded
+    assert encoder.weight.data_ptr() == master
+    cache.release_if_needed.assert_called_once_with(force=False)
