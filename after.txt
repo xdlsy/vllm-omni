@@ -1,0 +1,3 @@
+injected_failure True cache call(force=True) cpu_master_restored True
+injected_failure False cache call(force=False) cpu_master_restored True
+PASS

@@ -1,0 +1,7 @@
+E   Expected: release_if_needed(force=True)
+E     Actual: release_if_needed(force=False)
+E   Expected: release_if_needed(force=True)
+E     Actual: release_if_needed(force=False)
+FAILED tests/diffusion/offloader/test_module_residency.py::test_failed_sequential_encode_forces_cache_release_before_retry[False]
+FAILED tests/diffusion/offloader/test_module_residency.py::test_failed_sequential_encode_forces_cache_release_before_retry[True]
+2 failed, 18 deselected, 18 warnings in 11.52s

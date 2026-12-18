@@ -1,0 +1,3 @@
+injected_failure True cache call(force=False) cpu_master_restored True
+Expected: release_if_needed(force=True)
+  Actual: release_if_needed(force=False)
