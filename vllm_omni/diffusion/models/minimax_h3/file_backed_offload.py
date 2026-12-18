@@ -200,6 +200,13 @@ class FileBackedBlockOffloader:
                 start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
                 self._read_into(source, staging[start : start + source["bytes"]])
 
+    def _host_block(self, index: int, slot: int) -> torch.Tensor:
+        h2d_done = self.h2d_done[slot]
+        if h2d_done is not None:
+            h2d_done.synchronize()
+        self._read_block(index, self.cpu_slots[slot])
+        return self.cpu_slots[slot][: self.blocks[index]["bytes"] // 2]
+
     def begin_step(self, step: int, remaining: int, *, workspace: int | None = None) -> None:
         """Only the repeated DiT calls participate in weight caching."""
         assert self.copy_stream is not None
@@ -221,17 +228,20 @@ class FileBackedBlockOffloader:
         assert self.copy_stream is not None
         block = self.blocks[index]
         size = block["bytes"] // 2
-        staging = self.cpu_slots[slot][:size]
-        source, missing = self.cache.host_buffer(index, staging) if self.cache else (staging, True)
-        if source is not staging and missing:
-            self._read_block(index, source)
-        h2d_done = self.h2d_done[slot]
-        if h2d_done is not None:
-            h2d_done.synchronize()
-        if source is staging:
-            self._read_block(index, staging)
+        if self.cache is None:
+            staging = self._host_block(index, slot)
         else:
-            staging.copy_(source)
+            staging = self.cpu_slots[slot][:size]
+            source, missing = self.cache.host_buffer(index, staging)
+            if source is not staging and missing:
+                self._read_block(index, source)
+            h2d_done = self.h2d_done[slot]
+            if h2d_done is not None:
+                h2d_done.synchronize()
+            if source is staging:
+                self._read_block(index, staging)
+            else:
+                staging.copy_(source)
         weights = self.gpu_slots[slot]
         if self.cache:
             weights = self.cache.gpu.get(index, weights)
