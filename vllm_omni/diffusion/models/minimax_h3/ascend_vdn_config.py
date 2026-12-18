@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 
 class AscendVDNOffloadConfig(BaseModel):
@@ -14,15 +14,22 @@ class AscendVDNOffloadConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     fused_weights_dir: Path
-    w8a8_weights_dir: Path
+    w8a8_weights_dir: Path | None = None
+    quantization: Literal["offline_int8", "online_int8"] = "offline_int8"
     num_slots: Annotated[int, Field(strict=True, ge=2, le=3)] = 3
 
     @field_validator("fused_weights_dir", "w8a8_weights_dir")
     @classmethod
-    def validate_absolute_path(cls, path: Path) -> Path:
-        if not path.is_absolute():
+    def validate_absolute_path(cls, path: Path | None) -> Path | None:
+        if path is not None and not path.is_absolute():
             raise ValueError("Weight directories must be absolute paths")
         return path
+
+    @model_validator(mode="after")
+    def validate_quantization(self) -> "AscendVDNOffloadConfig":
+        if (self.w8a8_weights_dir is not None) != (self.quantization == "offline_int8"):
+            raise ValueError("w8a8_weights_dir is required only for offline_int8 streaming")
+        return self
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "AscendVDNOffloadConfig | None":

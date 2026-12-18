@@ -772,6 +772,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
+        self.streamed_weight_identity: object | None = None
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
@@ -862,14 +863,33 @@ class MiniMaxH3AdalnProj(nn.Module):
         if self._offload_weights and self._weight_stager is None:
             self._prepare_weight_stager(t_emb.device)
 
+        cache = self._adaln_cache
+        prepare_first = self._offload_weights and cache is not None and cache.prepare_offload_signature
+
         def project() -> torch.Tensor:
-            self._prepare_weight_stager(t_emb.device)
+            if self._offload_weights and not prepare_first:
+                self._prepare_weight_stager(t_emb.device)
             return self._project_many((t_emb,))[0]
+
+        identity = self.streamed_weight_identity
+        if prepare_first:
+            # Preparing the pinned CPU master can rebind the registered
+            # parameters. Use its live pointer and version for the cache key.
+            self._prepare_weight_stager(t_emb.device)
+            stable_signature = self._host_signature
+        else:
+            stable_signature = None if identity is None else (identity, id(self.linear), t_emb.device, t_emb.dtype)
 
         return (
             project()
-            if self._adaln_cache is None
-            else self._adaln_cache.project(self._cache_name, self.linear, t_emb, project)
+            if cache is None
+            else cache.project(
+                self._cache_name,
+                self.linear,
+                t_emb,
+                project,
+                stable_signature=stable_signature,
+            )
         )
 
     @torch.compiler.disable
@@ -934,7 +954,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,
-            quant_config,
+            None if getattr(quant_config, "vdn_streamed_projections_only", False) else quant_config,
             expand_ratio=6,
             modality_num=MINIMAX_H3_ADALN_MODALITY_NUM,
             prefix=f"{prefix}.adaln_proj",

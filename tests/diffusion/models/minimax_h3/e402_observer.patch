@@ -1,0 +1,13 @@
+--- a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
++++ b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+@@ -470,4 +470,8 @@
+     return switched, base.update_mask_dev, anchor
+-
+-
++
++
++from vdn_all_on_observer import observe_denoise
++
++
++@observe_denoise
+ def minimax_h3_denoise_loop(

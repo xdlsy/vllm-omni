@@ -1617,6 +1617,14 @@ class MiniMaxH3Pipeline(
             validate_h3_transformer_offload(quant_config, resolved_offload)
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
+        vdn_streaming = self._ascend_vdn_offload
+        if vdn_streaming is not None and vdn_streaming.quantization == "online_int8":
+            from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+            if od_config.quantization_config is not None:
+                raise ValueError("VDN online INT8 streaming owns the transformer's quantization configuration")
+            transformer_quant_config = DiffusionInt8Config(activation_scheme="dynamic")
+            transformer_quant_config.vdn_streamed_projections_only = True
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
             from .checkpoint_quantization import fasth3_fp8_config
 
@@ -1729,6 +1737,8 @@ class MiniMaxH3Pipeline(
                         fused_weights_dir=offload.fused_weights_dir,
                         w8a8_weights_dir=offload.w8a8_weights_dir,
                         num_slots=offload.num_slots,
+                        weight_nz=vdn_sdk is not None and vdn_sdk.options.weight_nz,
+                        qbmm_swiglu=vdn_sdk is not None and vdn_sdk.options.qbmm_swiglu,
                     )
                 self._file_backed_weight_names = {f"transformer.{name}" for name in names}
                 self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
