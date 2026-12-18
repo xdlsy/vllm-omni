@@ -1,0 +1,86 @@
+--- a/vllm_omni/diffusion/diffusion_kv/initialization.py
++++ b/vllm_omni/diffusion/diffusion_kv/initialization.py
+@@ -15,7 +15,10 @@
+     generate_scheduler_kv_cache_config,
+     resolve_kv_cache_block_sizes,
+ )
+-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
++class KVCacheLayerConfig:
++    def __init__(self,*a,**k): raise RuntimeError("Paged KV unavailable under 0.34")
++
++from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+ 
+ from vllm_omni.diffusion.data import OmniDiffusionConfig
+ from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+--- a/vllm_omni/diffusion/diffusion_kv/paged_attention_adapter.py
++++ b/vllm_omni/diffusion/diffusion_kv/paged_attention_adapter.py
+@@ -17,7 +17,10 @@
+ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
+ from vllm.v1.attention.selector import get_attn_backend
+ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
++class KVCacheLayerConfig:
++    def __init__(self,*a,**k): raise RuntimeError("Paged KV unavailable under 0.34")
++
++from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+ from vllm.v1.worker.gpu.block_table import BlockTables
+ 
+--- a/vllm_omni/diffusion/layers/indexed_modulation.py
++++ b/vllm_omni/diffusion/layers/indexed_modulation.py
+@@ -17,7 +17,7 @@
+ # Ascend CANN limits the launch coreDim to uint16.
+ _MAX_1D_GRID_SIZE = 65535
+ _GATE_BLOCK_N = 2048
+-_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b", "ascend950")
++_EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b",)
+ _EAGLE_INDEXED_GATE_MAX_HIDDEN_SIZE = 7168
+ 
+ 
+@@ -477,7 +477,7 @@
+         except ImportError:
+             pass
+         else:
+-            return mindiesd_indexed_gate(x, gate, other, indices)
++            return mindiesd_indexed_gate(torch.empty_like(x), x, gate, other, indices)
+ 
+     output = torch.empty_like(x)
+     # Measured and checked bit-identical on NVIDIA only; ROCm keeps the row kernel.
+--- a/vllm_omni/diffusion/offloader/module_residency.py
++++ b/vllm_omni/diffusion/offloader/module_residency.py
+@@ -473,6 +473,7 @@
+         self.cache_retention = cache_retention
+         self.retain_device_storage = retain_device_storage
+         self.pack_by_dtype = pack_by_dtype
++        print("H3 stager pack_by_dtype", pack_by_dtype, "pin_memory", pin_memory, flush=True)
+         self.loaded = False
+         self._groups = self._snapshot_groups(
+             modules,
+--- a/vllm_omni/diffusion/worker/diffusion_worker.py
++++ b/vllm_omni/diffusion/worker/diffusion_worker.py
+@@ -1377,7 +1377,14 @@
+             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
+             if diffusion_kv_metadata is not None:
+                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
++            import os as _os, torch as _t, json as _json
++            _dev = _t.npu.current_device()
++            _t.npu.synchronize()
++            _t.npu.reset_peak_memory_stats(_dev)
+             output = self.model_runner.execute_model(request, **kwargs)
++            _t.npu.synchronize()
++            with open(_os.environ["H3_PEAK_DIR"] + f"/rank{_dev}.jsonl","a") as _fp:
++                print(_json.dumps([_t.npu.max_memory_allocated(_dev), _t.npu.max_memory_reserved(_dev)]),file=_fp)
+         if profiler:
+             profiler.step()
+ 
+--- a/vllm_omni/entrypoints/openai/serving_chat.py
++++ b/vllm_omni/entrypoints/openai/serving_chat.py
+@@ -99,7 +99,7 @@
+     ErrorResponse,
+     UsageInfo,
+ )
+-from vllm.entrypoints.serve.engine.types import ChatLikeRequest
++from vllm.entrypoints.serve.engine.typing import ChatLikeRequest
+ from vllm.entrypoints.serve.utils.api_utils import should_include_usage
+ from vllm.entrypoints.serve.utils.tool_calls_utils import (
+     maybe_filter_parallel_tool_calls,

@@ -1,0 +1,149 @@
+cpu-base.log
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+cpu-off.log
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+cpu-on.log
+H3 stager pack_by_dtype True pin_memory True
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+H3 stager pack_by_dtype True pin_memory True
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+H3 stager pack_by_dtype True pin_memory True
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+H3 stager pack_by_dtype True pin_memory True
+MiniMax-H3 model-level CPU offload enabled for selected components: legacy full topology
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+lo-base.log
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+lo-off.log
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+lo-on.log
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+H3 stager pack_by_dtype False pin_memory True
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Enabled rank-local layerwise offload for encoder text_encoder (77 blocks across 2 stacks)
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+H3 stager pack_by_dtype True pin_memory True
+H3 stager pack_by_dtype True pin_memory True
+H3 stager pack_by_dtype H3 stager pack_by_dtypeTrue  pin_memory TrueTrue 
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
+Video sampling params: steps=4 guidance=None guidance_2=None seed=1101
+POST /v1/videos/sync HTTP/1.1" 200 OK
