@@ -11,13 +11,14 @@ scheduling; the SDK runs both VDN branches and returns one ``[L, hidden]`` tenso
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
 from mindiesd.layers.flash_attn import VDNAttention
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import ReplicatedLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -25,9 +26,27 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_sp_group,
     get_sp_window_return_group,
 )
+from vllm_omni.diffusion.layers.norm import RMSNorm
+from vllm_omni.quantization.activation_cache import reuse_dynamic_int8
 
+from .ascend_vdn_config import MindIEVDNRuntimeConfig
 from .minimax_h3_blocks import MINIMAX_H3_LASER_INPUT_SCALE, MiniMaxH3Attention, _vdn_requires_vdnh3_candidate
 from .vdnh3 import VDNConfig, _column, _replicated
+
+logger = init_logger(__name__)
+
+_RMS_NORM_FORWARD = RMSNorm.forward
+_RMS_NORM_FORWARD_NPU = RMSNorm.forward_npu
+
+_QUANTIZED_VDN_PROJECTIONS = frozenset(
+    {
+        "vdn.linear_attention.beta_proj",
+        "vdn.linear_attention.output_gate.down",
+        "vdn.linear_attention.output_gate.up",
+        "vdn.to_out_linear",
+        "vdn.softmax_gate.up",
+    }
+)
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -66,10 +85,24 @@ def sdk_config(config: VDNConfig, arch: Any) -> dict[str, Any]:
 def _layer_factory(prefix: str, quant_config: QuantizationConfig | None) -> Callable:
     """vLLM TP layers for the SDK's gates and projections; ``name`` is relative to the attention layer."""
 
+    online = getattr(quant_config, "vdn_streamed_projections_only", False)
+
     def factory(kind: str, in_features: int, out_features: int, *, bias: bool, name: str) -> torch.nn.Module:
         layer_prefix = f"{prefix}.{name}"
+        if online and name in _QUANTIZED_VDN_PROJECTIONS:
+            # Online VDN is TP1 and already materializes its weights per rank.
+            return ReplicatedLinear(
+                in_features,
+                out_features,
+                bias=bias,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix=layer_prefix,
+            )
         if kind == "column":
             return _column(in_features, out_features, bias=bias, prefix=layer_prefix)
+        if kind == "replicated" and not bias:
+            return _replicated(in_features, out_features, prefix=layer_prefix)
         if kind == "row":
             return RowParallelLinear(
                 in_features,
@@ -80,8 +113,6 @@ def _layer_factory(prefix: str, quant_config: QuantizationConfig | None) -> Call
                 quant_config=quant_config,
                 prefix=layer_prefix,
             )
-        if kind == "replicated" and not bias:
-            return _replicated(in_features, out_features, prefix=layer_prefix)
         raise ValueError(f"MindIE-SD VDN requested an unsupported {kind} layer with bias={bias}")
 
     def shard(param: torch.nn.Parameter, dim: int) -> None:
@@ -114,22 +145,60 @@ class MindIEVDN:
     dynamic_video: bool
     parallel: dict[str, Any] | None
     sp_size: int
+    options: MindIEVDNRuntimeConfig = field(default_factory=MindIEVDNRuntimeConfig)
 
     @classmethod
     def from_config(
-        cls, config: VDNConfig, arch: Any, *, linear_backend: str, spec: Any, dynamic_video: bool
+        cls,
+        config: VDNConfig,
+        arch: Any,
+        *,
+        linear_backend: str,
+        spec: Any,
+        dynamic_video: bool,
+        runtime: MindIEVDNRuntimeConfig | None = None,
     ) -> MindIEVDN:
+        runtime = runtime or MindIEVDNRuntimeConfig()
         sp_size = get_sequence_parallel_world_size()
         if arch.num_attention_heads % sp_size:
             raise ValueError(f"VDN attention heads must be divisible by Ulysses SP size {sp_size}")
+        parallel = _sdk_parallel(sp_size)
+        if parallel is not None:
+            parallel.update(runtime.parallel_options())
         return cls(
             config=sdk_config(config, arch),
             linear_backend=linear_backend,
             window=window_options(spec),
             dynamic_video=dynamic_video,
-            parallel=_sdk_parallel(sp_size),
+            parallel=parallel,
             sp_size=sp_size,
+            options=runtime,
         )
+
+
+def _drain_frame_stats_on_error(frame_stats: Any) -> None:
+    if frame_stats is not None:
+        try:
+            frame_stats.wait()
+        except Exception:
+            # Keep the original forward failure when the collective also fails.
+            logger.warning("VDN frame statistics failed while unwinding attention", exc_info=True)
+
+
+def _is_standard_npu_rms_norm(norm: torch.nn.Module, head_dim: int, eps: float) -> bool:
+    if type(norm) is not RMSNorm:
+        return False
+    if norm.hidden_size != head_dim or norm.variance_epsilon != eps:
+        return False
+    forward = norm.forward
+    dispatch = getattr(norm, "_forward_method", None)
+    return (
+        getattr(forward, "__self__", None) is norm
+        and getattr(forward, "__func__", None) is _RMS_NORM_FORWARD
+        and getattr(dispatch, "__self__", None) is norm
+        and getattr(dispatch, "__func__", None) is _RMS_NORM_FORWARD_NPU
+        and getattr(norm.forward_npu, "__func__", None) is _RMS_NORM_FORWARD_NPU
+    )
 
 
 class OmniVDNAttention(VDNAttention):
@@ -161,6 +230,7 @@ class OmniVDNAttention(VDNAttention):
             q_norm=old.q_norm,
             k_norm=old.k_norm,
             out_proj=old.out_proj,
+            **runtime.options.linear_output_options(),
         )
         self.qkv_proj = old.qkv_proj
         self.attention = attention
@@ -169,11 +239,21 @@ class OmniVDNAttention(VDNAttention):
         self.head_dim = old.head_dim
         self.window = runtime.window
         self.sp_size = runtime.sp_size
+        self.reuse_activation_quant = runtime.options.reuse_activation_quant
         if self.sp_size > 1:
             attention.skip_sequence_parallel = True
         checks = attention._schedule_candidate_checks
         checks[checks.index(old._vsa_candidate_needs_gate)] = self._vsa_candidate_needs_gate
         attention.add_schedule_candidate_check(self._check_vdn_candidate)
+
+    def _window_rms_norms_are_standard(self) -> bool:
+        """Identify the Omni Q/K norm modules that dispatch to torch_npu RMSNorm."""
+        if super()._window_rms_norms_are_standard():
+            return True
+        return all(
+            _is_standard_npu_rms_norm(norm, self.head_dim, self.options.qk_norm_eps)
+            for norm in (self.q_norm, self.k_norm)
+        )
 
     def _check_vdn_candidate(self, record: ScheduleCandidate) -> str | None:
         reason = _vdn_requires_vdnh3_candidate(record)
@@ -215,19 +295,31 @@ class OmniVDNAttention(VDNAttention):
         _, backend, spec = self.attention.effective_attention()
         if backend is None or backend.get_name() != "VDNH3_ATTN" or window_options(spec) != self.window:
             raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
-        qkv = self.qkv_proj(x)
-        qkv = qkv[0] if isinstance(qkv, tuple) else qkv
-        q, k, v = qkv.unflatten(-1, (-1, self.head_dim)).split([self.local_heads] * 3, dim=1)
-        return super().forward(
-            hidden_states=x,
-            q=q,
-            k=k,
-            v=v,
-            rope=rope_table,
-            layout=dict(
-                used=vdn_window.used,
-                text_len=vdn_window.text_len,
-                video_start=vdn_window.video_start,
-                grid=(vdn_window.num_frames, vdn_window.frame_height, vdn_window.frame_width),
-            ),
+        layout = dict(
+            used=vdn_window.used,
+            text_len=vdn_window.text_len,
+            video_start=vdn_window.video_start,
+            grid=(vdn_window.num_frames, vdn_window.frame_height, vdn_window.frame_width),
         )
+        return self._forward_sdk(x, rope_table, layout)
+
+    def _forward_sdk(self, x: torch.Tensor, rope_table: torch.Tensor | None, layout: dict) -> torch.Tensor:
+        prepare_frame_stats = getattr(self, "prepare_frame_stats", None)
+        frame_stats = prepare_frame_stats(x, layout=layout) if prepare_frame_stats is not None else None
+        try:
+            with reuse_dynamic_int8(x, enabled=self.reuse_activation_quant):
+                qkv = self.qkv_proj(x)
+                qkv = qkv[0] if isinstance(qkv, tuple) else qkv
+                q, k, v = qkv.unflatten(-1, (-1, self.head_dim)).split([self.local_heads] * 3, dim=1)
+                return super().forward(
+                    hidden_states=x,
+                    q=q,
+                    k=k,
+                    v=v,
+                    rope=rope_table,
+                    layout=layout,
+                    **({"frame_stats": frame_stats} if frame_stats is not None else {}),
+                )
+        except BaseException:
+            _drain_frame_stats_on_error(frame_stats)
+            raise
