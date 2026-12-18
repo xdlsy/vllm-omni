@@ -132,9 +132,11 @@ def _fasth3_requires_vsa_candidate(record: ScheduleCandidate) -> str | None:
     )
 
 
-def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate) -> str | None:
+def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate, *, delegated: bool = False) -> str | None:
     """Schedule candidate check for VDN-H3 checkpoints, registered by MiniMaxH3Attention.enable_vdn."""
     if record.backend_cls.get_name() == "VDNH3_ATTN":
+        if not delegated and getattr(record.spec, "vdn_kv_layout", None) == "paged":
+            return "paged VDN requires delegation to MindIE-SD"
         return None
     return (
         "the VDN-H3 checkpoint pairs its learned attention half with the VDNH3_ATTN frame window, which "

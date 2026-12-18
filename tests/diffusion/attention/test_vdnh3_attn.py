@@ -46,6 +46,56 @@ def _sdpa(q, k, v, mask=None):
     return out.transpose(1, 2)
 
 
+def test_vdn_contiguous_layout_keeps_laser_provider():
+    spec = AttentionSpec(backend="VDNH3_ATTN", vdn_npu_provider="laser", vdn_kv_layout="contiguous")
+    assert spec.backend_kwargs() == {"vdn_npu_provider": "laser", "vdn_kv_layout": "contiguous"}
+
+
+def test_vdn_paged_options_survive_per_role_resolution():
+    options = {
+        "vdn_npu_provider": "eagle_bsa",
+        "vdn_npu_sparsity": 0.8,
+        "vdn_kv_layout": "paged",
+        "vdn_dense_backend": "laser",
+    }
+    config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
+    spec, _ = config.resolve_with_source("minimax_h3.dit")
+    assert spec.backend_kwargs() == options
+
+
+@pytest.mark.parametrize(
+    ("provider", "layout", "dense"),
+    [
+        ("laser", "paged", None),
+        ("eagle_bsa", "invalid", None),
+        ("eagle_bsa", "paged", "invalid"),
+        ("eagle_bsa", "contiguous", "laser"),
+        ("eagle_bsa", None, "laser"),
+        ("eagle_bsa", "", "flash_attn"),
+    ],
+)
+def test_vdn_invalid_paged_config(provider, layout, dense):
+    with pytest.raises(ValueError, match="vdn_"):
+        AttentionSpec(backend="VDNH3_ATTN", vdn_npu_provider=provider, vdn_kv_layout=layout, vdn_dense_backend=dense)
+
+
+def test_native_window_rejects_sdk_only_paging(monkeypatch):
+    from vllm_omni.diffusion.attention.backends import vdnh3_attn, vdnh3_npu
+
+    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(FlashAttentionImpl, "__init__", lambda self, **kwargs: None)
+    monkeypatch.setattr(vdnh3_npu, "prepare_vdn_npu_provider", lambda provider: None)
+    impl = VDNAttentionImpl(
+        num_heads=2,
+        head_size=128,
+        softmax_scale=0.125,
+        backend_kwargs={"vdn_npu_provider": "eagle_bsa", "vdn_kv_layout": "paged"},
+    )
+    q = torch.empty(1, 8, 2, 128)
+    with pytest.raises(ValueError, match="delegation to MindIE-SD"):
+        impl.forward_npu(q, q, q)
+
+
 def test_vdn_backend_is_registered():
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_path().endswith("vdnh3_attn.VDNAttentionBackend")
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_class().supports_multi_doc_packed_varlen() is False

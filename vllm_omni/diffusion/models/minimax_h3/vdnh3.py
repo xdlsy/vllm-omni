@@ -421,6 +421,10 @@ def resolve_vdn_mindiesd(
     runtime = MindIEVDNRuntimeConfig.from_additional_config(additional)
     offload = AscendVDNOffloadConfig.from_additional_config(additional)
     if linear is None:
+        attention_config = getattr(od_config, "diffusion_attention_config", None)
+        if checkpoint is not None and getattr(attention_config, "strategy", None) is None:
+            if getattr(_resolve_dit_attention_spec(od_config), "vdn_kv_layout", None) == "paged":
+                raise ValueError(f"vdn_kv_layout='paged' requires {VDN_MINDIESD}")
         if offload is not None and offload.quantization == "online_int8":
             raise ValueError(f"VDN online INT8 weight streaming requires {VDN_MINDIESD}='fla_npu'")
         if runtime != MindIEVDNRuntimeConfig():

@@ -47,6 +47,8 @@ class Linear(nn.Module):
 class SDKLayer(nn.Module):
     """Stand-in for ``mindiesd.layers.flash_attn.VDNAttention``."""
 
+    window_capabilities = frozenset({"explicit_layout", "paged_adapter"})
+
     def __init__(
         self,
         config,
@@ -60,8 +62,10 @@ class SDKLayer(nn.Module):
         q_norm,
         k_norm,
         out_proj,
+        **window_kwargs,
     ):
         super().__init__()
+        self.window_kwargs = window_kwargs
         heads, dim, hidden = (config[key] for key in ("num_heads", "head_dim", "hidden_size"))
         self.options = dict(
             config=config,
@@ -246,7 +250,7 @@ def test_fla_npu_accepts_dynamic_video_and_weight_streaming_on_ascend(sdk, monke
 def test_runtime_maps_the_checkpoint_and_window_options(sdk):
     spec = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_npu_sparsity=0.5)
     runtime = resolve("torch", spec=spec)
-    assert runtime.linear_backend == "torch" and runtime.window == ("eagle_bsa", 0.5)
+    assert runtime.linear_backend == "torch" and runtime.window == ("eagle_bsa", 0.5, "contiguous", "flash_attn")
     assert runtime.parallel is None and runtime.sp_size == 1 and not runtime.dynamic_video
     assert runtime.config == dict(
         hidden_size=HIDDEN,
@@ -264,9 +268,56 @@ def test_runtime_maps_the_checkpoint_and_window_options(sdk):
         enable_softmax_gate=True,
     )
     assert (sdk.window_options(None), sdk.window_options(SimpleNamespace(vdn_npu_provider="laser"))) == (
-        ("flash_attn", 0.0),
-        ("laser", 0.0),
+        ("flash_attn", 0.0, "contiguous", "flash_attn"),
+        ("laser", 0.0, "contiguous", "flash_attn"),
     )
+
+
+def test_paged_requires_sdk_and_ulysses(sdk):
+    spec = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_kv_layout="paged")
+    with pytest.raises(ValueError, match="minimax_h3_vdn_mindiesd"):
+        resolve(None, spec=spec)
+    with pytest.raises(ValueError, match="Ulysses"):
+        resolve("torch", spec=spec)
+    candidate = SimpleNamespace(backend_cls=VDN, spec=spec)
+    assert "MindIE-SD" in blocks._vdn_requires_vdnh3_candidate(candidate)
+
+
+@pytest.mark.parametrize("dense", [None, "laser"])
+def test_paged_options_reach_sdk_and_are_part_of_schedule(sdk, monkeypatch, dense):
+    monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=object()))
+    monkeypatch.setattr(sdk, "get_sp_window_return_group", lambda: None)
+    spec = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_kv_layout="paged", vdn_dense_backend=dense)
+    layer = install(resolve("torch", spec=spec), old_layer(spec))
+    assert layer.window_kwargs == {"kv_layout": "paged", "dense_backend": dense or "flash_attn"}
+    check = layer._check_vdn_candidate
+    assert check(SimpleNamespace(backend_cls=VDN, spec=spec)) is None
+    for layout, backend in [("contiguous", None), ("paged", "flash_attn" if dense else "laser")]:
+        changed = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_kv_layout=layout, vdn_dense_backend=backend)
+        assert "configured VDNH3_ATTN window" in check(SimpleNamespace(backend_cls=VDN, spec=changed))
+
+
+def test_legacy_paging_is_frozen_and_explicit_layout_wins(sdk, monkeypatch):
+    monkeypatch.delenv("VDN_G3_PAGED", raising=False)
+    spec = SimpleNamespace(vdn_npu_provider="eagle_bsa")
+    layer = install(resolve("torch", spec=spec), old_layer(spec))
+    assert layer.window_kwargs == {"kv_layout": "contiguous", "dense_backend": "flash_attn"}
+    with monkeypatch.context() as legacy:
+        legacy.delattr(SDKLayer, "window_capabilities")
+        assert install(resolve("torch", spec=spec), old_layer(spec)).window_kwargs == {}
+    monkeypatch.setenv("VDN_G3_PAGED", "1")
+    monkeypatch.setenv("VDN_G3_DENSE_LASER", "1")
+    contiguous = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_kv_layout="contiguous")
+    layer = install(resolve("torch", spec=contiguous), old_layer(contiguous))
+    assert layer.window_kwargs == {"kv_layout": "contiguous", "dense_backend": "flash_attn"}
+    monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=object()))
+    monkeypatch.setattr(sdk, "get_sp_window_return_group", lambda: None)
+    layer = install(resolve("torch", spec=spec), old_layer(spec))
+    monkeypatch.delenv("VDN_G3_PAGED")
+    assert layer.window_kwargs == {"kv_layout": "paged", "dense_backend": "laser"}
+    assert layer._check_vdn_candidate(SimpleNamespace(backend_cls=VDN, spec=spec)) is None
 
 
 def test_installation_requires_the_vdnh3_backend(sdk):
@@ -468,8 +519,10 @@ def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, monkeypatch, sp_size)
         window = VDNLayout(used, 3, 4, frames, height, width, 2, 1, "both")
         x = torch.zeros(total // sp_size, HIDDEN, dtype=torch.bfloat16)
         kwargs = packed(
-            window, rope_table=torch.zeros(total, 6, dtype=torch.bfloat16),
-            cu_seqlens=torch.tensor([0, total]), packed_total=total,
+            window,
+            rope_table=torch.zeros(total, 6, dtype=torch.bfloat16),
+            cu_seqlens=torch.tensor([0, total]),
+            packed_total=total,
         )
         assert layer(x, **kwargs) is layer.sentinel
         assert [tuple(t.shape) for t in layer.calls[-1][1:4]] == [(total // sp_size, HEADS, DIM)] * 3
