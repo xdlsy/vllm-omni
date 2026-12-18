@@ -78,7 +78,6 @@ from vllm_omni.diffusion.offloader.config import (
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind
-from vllm_omni.diffusion.offloader.sequential_backend import set_sequential_offload_stager
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
     _sync_if_useful,
@@ -2405,15 +2404,10 @@ class MiniMaxH3Pipeline(
         encode_kwargs = dict(vision_kwargs)
         if self.device.type == "npu":
             encode_kwargs["return_on_device"] = True
-        if getattr(self, "_model_cpu_offload_modules", None):
-            if self._encoder_weight_transfer:
-                with self._component_on_device(self.text_encoder):
-                    return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
-            # Invoke nn.Module.__call__ so the generic model-level offloader
-            # swaps the resident DiT and encoder.
+        sequential = bool(getattr(self, "_model_cpu_offload_modules", None))
+        if sequential and not self._encoder_weight_transfer:
             return self.text_encoder(input_ids, **encode_kwargs)
-
-        if self._uses_manual_component_offload(self.text_encoder):
+        if sequential or self._uses_manual_component_offload(self.text_encoder):
             with self._component_on_device(self.text_encoder):
                 return self.text_encoder.encode_ids(input_ids, **encode_kwargs)
 
@@ -2482,6 +2476,10 @@ class MiniMaxH3Pipeline(
             }
         elif upscaler is not None:
             selection_options["offload_encoder_modules"] = selected_stages
+        if self._encoder_weight_transfer:
+            selection_options["encoder_stager_factories"] = {
+                self.text_encoder: partial(self.text_encoder.prepare_weight_offload, pin_memory=pin_memory)
+            }
         apply_sequential_offload(
             dit_modules=dits,
             encoder_modules=stages,
@@ -2491,20 +2489,6 @@ class MiniMaxH3Pipeline(
             offload_initial_dits=offload_components is None or DIT_COMPONENT in offload_components,
             **selection_options,
         )
-
-        if self._encoder_weight_transfer and (
-            offload_components is None or TEXT_ENCODER_COMPONENT in offload_components
-        ):
-            try:
-                stager = self.text_encoder.prepare_weight_offload(pin_memory=pin_memory)
-                if stager is not None:
-                    set_sequential_offload_stager(self.text_encoder, stager)
-            except BaseException:
-                try:
-                    remove_sequential_offload(modules)
-                except BaseException:
-                    logger.exception("Failed to remove sequential hooks after encoder staging failure")
-                raise
 
         self._model_cpu_offload_modules = modules
         logger.info(

@@ -196,3 +196,34 @@ def test_packed_layerwise_staging_excludes_blocks_and_reuses_cache(mocker, encod
     )
     assert stager.return_value.method_calls == [mocker.call.load(), mocker.call.offload()] * 2
     assert hook.offload_layer.call_count == 2
+
+
+def test_staging_failure_restores_dit_and_removes_hooks(mocker, encoder):
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.text_encoder = encoder
+    pipeline.transformer = torch.nn.Linear(2, 2)
+    pipeline.video_vae = torch.nn.Linear(2, 2)
+    pipeline.audio_vae = torch.nn.Linear(2, 2)
+    pipeline._encoder_weight_transfer = True
+    weight = mocker.Mock()
+    original = mocker.Mock(device=torch.device("cuda:0"))
+    host = mocker.Mock(device=torch.device("cpu"))
+    original.to.return_value = host
+    host.to.return_value = original
+    weight.data = original
+    type(weight).device = mocker.PropertyMock(side_effect=lambda: weight.data.device)
+    mocker.patch.object(pipeline.transformer, "parameters", return_value=[weight])
+    mocker.patch.object(pipeline_minimax_h3.current_omni_platform, "empty_cache")
+
+    def fail_preparation(*, pin_memory: bool) -> None:
+        assert weight.data is host
+        raise RuntimeError("staging failed")
+
+    mocker.patch.object(encoder, "prepare_weight_offload", side_effect=fail_preparation)
+    with pytest.raises(RuntimeError, match="staging failed"):
+        pipeline.enable_omni_model_cpu_offload(device=original.device, pin_memory=False, use_hsdp=False)
+    assert weight.data is original
+    host.to.assert_called_once_with(original.device)
+    for module in (pipeline.transformer, encoder, pipeline.video_vae, pipeline.audio_vae):
+        assert module._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is None

@@ -499,24 +499,7 @@ class PinnedModuleStager:
                 pack_pinned=False,
                 non_blocking=False,
             )
-            module_indices: dict[int, int] = {}
-            for index, module in enumerate(modules):
-                for target in chain(module.parameters(), module.buffers()):
-                    module_indices.setdefault(id(target), index)
-            packs: dict[tuple[int, torch.dtype], list[_StorageGroup]] = {}
-            for group in groups:
-                binding = group.bindings[0]
-                key = (module_indices[id(binding.target)], binding.dtype)
-                packs.setdefault(key, []).append(group)
-            packed_groups: list[_StorageGroup] = []
-            try:
-                for pack in packs.values():
-                    packed_groups.append(PinnedModuleStager._pack_groups(pack, pin_memory))
-            except _PinnedSlabAllocationError:
-                del packed_groups
-                logger.debug("Module pinned-host allocation failed; using separate pageable masters", exc_info=True)
-                return groups
-            return packed_groups
+            return PinnedModuleStager._pack_by_module_and_dtype(modules, groups, pin_memory)
         try:
             return _copy_groups_to_cpu(
                 source_groups,
@@ -532,6 +515,26 @@ class PinnedModuleStager:
                 pack_pinned=False,
                 non_blocking=False,
             )
+
+    @staticmethod
+    def _pack_by_module_and_dtype(
+        modules: tuple[nn.Module, ...], groups: list[_StorageGroup], pin_memory: bool
+    ) -> list[_StorageGroup]:
+        """Keep aliases together under their first owner and fall back to the original masters."""
+        module_indices: dict[int, int] = {}
+        for index, module in enumerate(modules):
+            for target in chain(module.parameters(), module.buffers()):
+                module_indices.setdefault(id(target), index)
+        packs: dict[tuple[int, torch.dtype], list[_StorageGroup]] = {}
+        for group in groups:
+            binding = group.bindings[0]
+            key = (module_indices[id(binding.target)], binding.dtype)
+            packs.setdefault(key, []).append(group)
+        try:
+            return [PinnedModuleStager._pack_groups(pack, pin_memory) for pack in packs.values()]
+        except _PinnedSlabAllocationError:
+            logger.debug("Module pinned-host allocation failed; using separate pageable masters", exc_info=True)
+            return groups
 
     @staticmethod
     def _pack_groups(groups: list[_StorageGroup], pin_memory: bool) -> _StorageGroup:
