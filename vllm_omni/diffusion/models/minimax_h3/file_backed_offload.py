@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Shared file-backed BF16 block transport; adapters own weight mappings."""
+"""Shared file-backed block transport; adapters own weight mappings."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from torch import nn
 
 from vllm_omni.diffusion.offloader.block_cache import BlockCache
 
-_CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32}
+from .offload_manifest import CHECKPOINT_DTYPES
 
 
 def bind_parameter(module: nn.Module, name: str, storage: torch.Tensor) -> nn.Parameter:
@@ -49,7 +49,7 @@ class FileBackedBlockOffloader:
 
         The manifest supplies model_path, shards, blocks and resident_tensors.
         Adapters validate source ranges and tensor layouts before construction.
-        Entries describe BF16 block weights or BF16/F32 resident state using
+        Entries describe block weights and resident state using
         runtime_name, shape, dtype, bytes and sources. CPU buffers already
         materialized by the adapter are retained for use between runs. Model
         parameters must be on meta; the original objects are reused on offload.
@@ -136,7 +136,7 @@ class FileBackedBlockOffloader:
         # Resident tensors can exceed one slot; reuse staging in bounded chunks.
         with self.copy_stream, memoryview(self.cpu_slots[0].view(torch.uint8).numpy()) as staging:
             for entry in self.resident:
-                storage = torch.empty(entry["shape"], dtype=_CHECKPOINT_DTYPES[entry["dtype"]], device=self.device)
+                storage = torch.empty(entry["shape"], dtype=CHECKPOINT_DTYPES[entry["dtype"]], device=self.device)
                 try:
                     row_bytes = math.prod(entry["shape"][1:]) * storage.element_size()
                     for source in entry["sources"]:
@@ -193,6 +193,13 @@ class FileBackedBlockOffloader:
             self.deactivate()
             raise
 
+    def _stage_block(self, block: dict, staging: memoryview) -> None:
+        for entry in block["parameters"]:
+            row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
+            for source in entry["sources"]:
+                start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
+                self._read_into(source, staging[start : start + source["bytes"]])
+
     def begin_step(self, step: int, remaining: int, *, workspace: int | None = None) -> None:
         """Only the repeated DiT calls participate in weight caching."""
         assert self.copy_stream is not None
@@ -204,11 +211,7 @@ class FileBackedBlockOffloader:
 
     def _read_block(self, index: int, buffer: torch.Tensor) -> None:
         with memoryview(buffer.view(torch.uint8).numpy()) as staging:
-            for entry in self.blocks[index]["parameters"]:
-                row_bytes = math.prod(entry["shape"][1:]) * 2
-                for source in entry["sources"]:
-                    start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
-                    self._read_into(source, staging[start : start + source["bytes"]])
+            self._stage_block(self.blocks[index], staging)
         self.stats["blocks_read"] += 1
 
     @torch.inference_mode()
@@ -275,11 +278,13 @@ class FileBackedBlockOffloader:
             self.deactivate()
             raise
 
-    @staticmethod
-    def _block_tensor(entry: dict, weights: torch.Tensor) -> torch.Tensor:
-        """View a runtime tensor within a BF16 block."""
-        start = entry["buffer_offset"] // 2
-        return weights[start : start + entry["bytes"] // 2].view(entry["shape"])
+    def _block_tensor(self, entry: dict, weights: torch.Tensor | int) -> torch.Tensor:
+        """View the entry in its checkpoint dtype within the shared byte storage."""
+        start = entry["buffer_offset"]
+        if isinstance(weights, int):
+            weights = self.gpu_slots[weights]
+        raw = weights.view(torch.uint8)[start : start + entry["bytes"]]
+        return raw.view(CHECKPOINT_DTYPES[entry["dtype"]]).view(entry["shape"])
 
     @contextmanager
     def layer(self, index: int) -> Generator[nn.Module, None, None]:
@@ -295,9 +300,9 @@ class FileBackedBlockOffloader:
                 if index in self._promotions:
                     slot = None
         entries = self.blocks[index]["parameters"]
-        for entry in entries:
-            self._bind_tensor(entry, self._block_tensor(entry, weights))
         try:
+            for entry in entries:
+                self._bind_tensor(entry, self._block_tensor(entry, weights))
             yield self.layers[index]
         finally:
             if slot is not None:
