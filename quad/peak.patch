@@ -1,0 +1,17 @@
+--- a/vllm_omni/diffusion/worker/diffusion_worker.py
++++ b/vllm_omni/diffusion/worker/diffusion_worker.py
+@@ -1377,7 +1377,14 @@
+             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
+             if diffusion_kv_metadata is not None:
+                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
++            import os as _os, torch as _t, json as _json
++            _dev = _t.npu.current_device()
++            _t.npu.synchronize()
++            _t.npu.reset_peak_memory_stats(_dev)
+             output = self.model_runner.execute_model(request, **kwargs)
++            _t.npu.synchronize()
++            with open(_os.environ["H3_PEAK_DIR"] + f"/rank{_dev}.jsonl","a") as _fp:
++                print(_json.dumps([_t.npu.max_memory_allocated(_dev), _t.npu.max_memory_reserved(_dev)]),file=_fp)
+         if profiler:
+             profiler.step()
+ 
