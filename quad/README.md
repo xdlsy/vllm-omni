@@ -31,3 +31,18 @@ mkdir quad
 export HCCL_OP_EXPANSION_MODE=AI_CPU GLOO_SOCKET_IFNAME=lo HCCL_SOCKET_IFNAME=lo VLLM_HOST_IP=127.0.0.1
 RUN=quad TP=4 python -u bench.py cpu-old-off cpu-new-off lo-old-on lo-new-on lo-new-off lo-old-off cpu-new-on cpu-old-on
 ```
+
+## HTTP percentiles
+
+Three warm observations per arm. These measurements include allocator probes only. The [stage comparison](../stages/README.md) uses separate synchronized starts against the merge base.
+
+|Arm|P50 s|P100 s|
+|---|---:|---:|
+|cpu-old-off|33.276|33.571|
+|cpu-new-off|33.323|33.622|
+|lo-old-on|26.253|26.524|
+|lo-new-on|26.307|26.536|
+|lo-new-off|26.194|26.538|
+|lo-old-off|26.353|26.427|
+|cpu-new-on|32.409|32.610|
+|cpu-old-on|32.410|32.662|
