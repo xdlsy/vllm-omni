@@ -1,0 +1,1 @@
+{"prompt": "At night, three cats march into a bedroom playing tiny brass instruments, then abruptly file out, with synchronized room ambience.", "width": "1344", "height": "768", "aspect_ratio": "16:9", "fps": "24", "num_inference_steps": "4", "flow_shift": "12", "seed": "1101", "extra_params": "{\"task\":\"t2va\",\"duration\":5.0,\"audio_flow_shift\":3.0}"}
