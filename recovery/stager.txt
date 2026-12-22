@@ -1,0 +1,4 @@
+fault offload 2.0008186800405383 npuSynchronizeDevice:../torch_npu/csrc/core/npu/NPUStream.cpp:714 NPU function error: AclrtSynchronizeDeviceWithTimeout, error code is 507046
+recovered offload
+fault load 2.000031129922718 npuSynchronizeDevice:../torch_npu/csrc/core/npu/NPUStream.cpp:714 NPU function error: AclrtSynchronizeDeviceWithTimeout, error code is 507046
+recovered load
