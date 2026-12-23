@@ -3,8 +3,10 @@
 
 import sys
 from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
+from itertools import product
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -14,6 +16,7 @@ from torch import nn
 
 from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _AscendVDNWeightOffloader
+from vllm_omni.diffusion.models.minimax_h3.offload_manifest import make_tensor_entry
 from vllm_omni.quantization.activation_cache import dynamic_int8_activation, reuse_dynamic_int8
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -67,6 +70,218 @@ def test_activation_cache_restores_context_after_nested_failure() -> None:
     assert len(calls) == 3
 
 
+def test_generated_int8_weights_stage_through_two_alternating_slots(tmp_path) -> None:
+    model = nn.Module()
+    model.arch = SimpleNamespace()
+    model.blocks = nn.ModuleList([nn.Module() for _ in range(3)])
+    manifest = dict(blocks=[], model_path=tmp_path, resident_tensors=[], generated_tensors={})
+    for index, block in enumerate(model.blocks):
+        block.mlp = nn.Module()
+        block.mlp.fc1 = nn.Module()
+        weight = torch.arange(21, dtype=torch.int8).view(3, 7) + index
+        template = nn.Parameter(torch.empty_like(weight, device="meta"), requires_grad=False)
+        block.mlp.fc1.register_parameter("weight", template)
+        name = f"blocks.{index}.mlp.fc1.weight"
+        manifest["generated_tensors"][name] = weight
+        entry = make_tensor_entry(name, template, [dict(shape=[3, 7], dtype="I8", bytes=21, generated_key=name)])
+        entry["buffer_offset"] = 0
+        manifest["blocks"].append(dict(bytes=22, parameters=[entry]))
+    offload = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    offload.gpu_slots = [torch.zeros(11, dtype=torch.bfloat16) for _ in range(2)]
+    offload._nz_slots = [{"mlp.fc1": torch.empty(3, 7, dtype=torch.int8)} for _ in range(2)]
+    for index, block in enumerate(offload.blocks):
+        slot = index % 2
+        storage = offload.gpu_slots[slot].view(torch.uint8)
+        with memoryview(storage.numpy()) as staging:
+            offload._stage_block(block, staging)
+        offload._prepare_prefetched_weights(block, slot)
+        entry = block["parameters"][0]
+        staged = offload._prepared_block_tensor(entry, slot)
+        assert torch.equal(staged, manifest["generated_tensors"][entry["runtime_name"]])
+        assert staged is offload._nz_slots[slot]["mlp.fc1"]
+
+
+@pytest.mark.parametrize(
+    ("enabled", "generated", "nz_available", "pretransposed"),
+    [(True, True, True, True), (False, True, True, False), (True, False, True, False), (True, True, False, False)],
+)
+def test_fc1_host_cache_pretranspose_survives_slot_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    generated: bool,
+    nz_available: bool,
+    pretransposed: bool,
+) -> None:
+    model = nn.Module()
+    model.arch = SimpleNamespace()
+    model.blocks = nn.ModuleList([nn.Module() for _ in range(4)])
+    checkpoint = tmp_path / "weights.bin"
+    payload = bytearray()
+    manifest = dict(blocks=[], model_path=tmp_path, resident_tensors=[], generated_tensors={})
+    weights = []
+    for index, block in enumerate(model.blocks):
+        block.mlp = nn.Module()
+        block.mlp.fc1 = nn.Module()
+        weight = torch.arange(96, dtype=torch.int8).view(3, 32) + index
+        weights.append(weight)
+        template = nn.Parameter(torch.empty_like(weight, device="meta"), requires_grad=False)
+        block.mlp.fc1.register_parameter("weight", template)
+        name = f"blocks.{index}.mlp.fc1.weight"
+        source = dict(shape=[3, 32], dtype="I8", bytes=96)
+        if generated:
+            manifest["generated_tensors"][name] = weight
+            source["generated_key"] = name
+        else:
+            source.update(shard=checkpoint.name, file_offset=len(payload), source_name=name)
+            payload.extend(weight.numpy().tobytes())
+        entry = make_tensor_entry(name, template, [source])
+        entry["buffer_offset"] = 2
+        manifest["blocks"].append(dict(bytes=98, parameters=[entry]))
+    checkpoint.write_bytes(payload)
+    monkeypatch.setenv("VDN_PREFETCH_PRETRANSPOSE_FC1", "1" if enabled else "0")
+    monkeypatch.delenv("VDN_PREFETCH_CPU_SETS", raising=False)
+    offload = _AscendVDNWeightOffloader(
+        model, manifest, torch.device("cpu"), num_slots=3, weight_nz=True, qbmm_swiglu=True
+    )
+    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    legacy_copies = []
+    legacy_copy = layout.copy_eagle_swiglu_nz
+
+    def observe_legacy_copy(target: torch.Tensor, source: torch.Tensor) -> None:
+        legacy_copies.append(source.shape)
+        legacy_copy(target, source)
+
+    monkeypatch.setattr(layout, "copy_eagle_swiglu_nz", observe_legacy_copy)
+    original_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs) -> torch.Tensor:
+        kwargs.pop("pin_memory", None)
+        return original_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch, "Event", lambda **kwargs: SimpleNamespace(record=lambda stream: None))
+    transfer_sources = []
+    original_copy = torch.Tensor.copy_
+
+    def observe_copy(target: torch.Tensor, source: torch.Tensor, non_blocking: bool = False) -> torch.Tensor:
+        if non_blocking:
+            transfer_sources.append(source.data_ptr())
+        return original_copy(target, source, non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", observe_copy)
+    for request in range(3):
+        offload.gpu_slots = [torch.empty(49, dtype=torch.bfloat16) for _ in range(3)]
+        offload.copy_stream = nullcontext()
+        has_nz_slot = nz_available and not (pretransposed and request == 2)
+        if has_nz_slot:
+            offload._nz_slots = [{"mlp.fc1": torch.empty((32, 3), dtype=torch.int8)} for _ in range(3)]
+        if not request and pretransposed:
+            replace = offload._replace_generated_block_storage
+
+            def interrupt_second_block(block: dict, storage: torch.Tensor, transposed_fc1: dict | None) -> None:
+                if block is offload.blocks[1]:
+                    raise RuntimeError("interrupted cache build")
+                replace(block, storage, transposed_fc1)
+
+            with monkeypatch.context() as during_build:
+                during_build.setattr(offload, "_replace_generated_block_storage", interrupt_second_block)
+                with pytest.raises(RuntimeError, match="interrupted cache build"):
+                    offload._prepare_host_cache(offload._host_cache_peak_bytes())
+            assert len(offload._host_cache) == 1
+            first = offload.blocks[0]["parameters"][0]
+            second = offload.blocks[1]["parameters"][0]
+            assert not offload._generated_tensors[first["runtime_name"]].is_contiguous()
+            assert offload._generated_tensors[second["runtime_name"]].is_contiguous()
+            raw = bytearray(first["bytes"])
+            offload._read_into(first["sources"][0], memoryview(raw))
+            assert raw == weights[0].numpy().tobytes()
+        if not request or not generated:
+            offload._prepare_host_cache(offload._host_cache_peak_bytes())
+        host_pointers = [block.data_ptr() for block in offload._host_cache]
+        for index, (block, weight) in enumerate(zip(offload.blocks, weights, strict=True)):
+            slot = index % 3
+            entry = block["parameters"][0]
+            actual_slot, storage, _ = offload._prefetch(index, slot, None)
+            assert actual_slot == slot and storage is offload.gpu_slots[slot]
+            staged = offload._prepared_block_tensor(entry, slot)
+            assert torch.equal(staged, weight)
+            assert staged.is_contiguous() is not pretransposed
+            assert staged.untyped_storage().data_ptr() == offload.gpu_slots[slot].untyped_storage().data_ptr()
+            offload._bind_tensor(entry, staged)
+            bound = model.blocks[index].mlp.fc1.weight
+            assert getattr(bound, "_vdn_pretransposed_fc1", False) is pretransposed
+            assert torch.equal(bound.contiguous(), weight)
+            if has_nz_slot:
+                assert torch.equal(offload._nz_slots[slot]["mlp.fc1"], weight.t())
+            if generated:
+                host = offload._generated_tensors[entry["runtime_name"]]
+                assert host.untyped_storage().data_ptr() == host_pointers[index]
+                assert torch.equal(host, weight)
+        assert transfer_sources[-4:] == host_pointers
+        offload.copy_stream = None
+        offload.deactivate()
+        assert all(block.mlp.fc1.weight.is_meta for block in model.blocks)
+        assert not offload.gpu_slots and not offload._nz_slots
+        assert bool(offload._host_cache) is generated
+    assert len(transfer_sources) == 12
+    assert len(legacy_copies) == (12 if nz_available and not pretransposed else 0)
+
+
+@pytest.mark.parametrize("use_nz", [False, True])
+def test_fc1_pretransposed_weight_materializes_only_for_nd(
+    monkeypatch: pytest.MonkeyPatch, use_nz: bool
+) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import quantized_projection as projection
+    from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
+
+    expected = torch.arange(96, dtype=torch.int8).view(3, 32)
+    transposed = expected.t().contiguous()
+    weight = nn.Parameter(transposed.t(), requires_grad=False)
+    weight._vdn_pretransposed_fc1 = True
+    scale = torch.ones(32)
+    layer = SimpleNamespace(
+        tp_size=1,
+        bias=None,
+        quant_method=NPUInt8LinearMethod.__new__(NPUInt8LinearMethod),
+        weight=weight,
+        weight_scale=scale,
+        _eagle_swiglu_weight_nz=transposed,
+    )
+    hidden = torch.empty(2, 3, dtype=torch.bfloat16)
+    activation = SimpleNamespace(
+        device=SimpleNamespace(type="npu"), dtype=hidden.dtype, shape=hidden.shape, reshape=hidden.reshape
+    )
+    launches = []
+    original_contiguous = torch.Tensor.contiguous
+
+    def observe_contiguous(tensor: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        if tensor is weight:
+            launches.append("materialize_nd")
+        return original_contiguous(tensor, *args, **kwargs)
+
+    def eagle_dispatch(_values, received, received_scale, **options) -> torch.Tensor:
+        assert received_scale is scale
+        assert options.get("transpose_weight", False) is use_nz
+        assert received.is_contiguous()
+        assert torch.equal(received, transposed if use_nz else expected)
+        launches.append("eagle")
+        return torch.empty(2, 16, dtype=torch.bfloat16)
+
+    def supports_swiglu(_x, received, _scale, *, transpose_x2: bool = False) -> bool:
+        return use_nz if transpose_x2 else received.is_contiguous()
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", observe_contiguous)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=lambda _: (None, None)))
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_quant_batch_matmul_swiglu=eagle_dispatch))
+    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    monkeypatch.setattr(layout, "int8_swiglu_supported", supports_swiglu)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    assert projection.try_qbmm_swiglu(layer, activation).shape == (2, 16)
+    assert launches == (["eagle"] if use_nz else ["materialize_nd", "eagle"])
+
+
 def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypatch) -> None:
     import vllm.distributed as parallel
 
@@ -89,6 +304,181 @@ def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypat
         assert torch.equal(reloaded, linear(time))
         assert not torch.equal(reloaded, cached)
         assert cache.misses == 2
+
+
+def _online_test_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.quantization import int8_config
+
+    class TestOnlineMethod:
+        pass
+
+    _, cpu_quantize = _fake_quantization()
+
+    def quantize_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        values, scales = cpu_quantize(weight)
+        return values.t().contiguous(), scales
+
+    monkeypatch.setattr(int8_config, "NPUInt8OnlineLinearMethod", TestOnlineMethod)
+    monkeypatch.setattr(int8_config, "quantize_npu_int8_weight", quantize_weight)
+    model = nn.Module()
+    model.arch = SimpleNamespace(num_attention_heads=2, attention_head_dim=2)
+    model.adaln_cache = SimpleNamespace(offload_weights=False)
+    model.blocks = nn.ModuleList([nn.Module(), nn.Module(), nn.Module()])
+    model.token_refiner = nn.Module()
+    model.token_refiner.blocks = nn.ModuleList([nn.Module()])
+    base, overlay, branch = {}, {}, {}
+
+    def linear(name: str, out_features: int, source: dict[str, torch.Tensor], value: int, *, bias=False) -> None:
+        parts = name.split(".")
+        parent = model
+        for part in parts[:-1]:
+            if not hasattr(parent, part):
+                parent.add_module(part, nn.Module())
+            parent = getattr(parent, part)
+        layer = nn.Linear(3, out_features, bias=bias, dtype=torch.bfloat16, device="meta")
+        layer.quant_method = TestOnlineMethod()
+        parent.add_module(parts[-1], layer)
+        source[f"{name}.weight"] = torch.arange(out_features * 3).view(out_features, 3).to(torch.bfloat16) + value
+        if bias:
+            source[f"{name}.bias"] = torch.arange(out_features).to(torch.bfloat16)
+
+    layers = ("blocks.0", "blocks.1", "blocks.2", "token_refiner.blocks.0")
+    projections = (("attn.qkv_proj", 12), ("attn.out_proj", 4), ("mlp.fc1", 8), ("mlp.fc2", 4))
+    for prefix, (path, width) in product(layers, projections):
+        linear(f"{prefix}.{path}", width, base, 0)
+    linear("condition_proj", 4, base, -1, bias=True)
+    for i in range(3):
+        prefix = f"blocks.{i}.attn.vdn"
+        for path, width in (
+            ("linear_attention.beta_proj", 2),
+            ("linear_attention.output_gate.down", 2),
+            ("linear_attention.output_gate.up", 4),
+            ("softmax_gate.up", 2),
+            ("to_out_linear", 4),
+        ):
+            linear(f"{prefix}.{path}", width, branch, i, bias=path.endswith(".up"))
+    fused_name = "blocks.0.attn.qkv_proj.weight"
+    overlay[fused_name] = base[fused_name] + 41
+    model.vdn_parameter_names = lambda: set(branch)
+
+    def save_indexed(name: str, data: dict[str, torch.Tensor]) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        filename = "weights.safetensors"
+        save_file(data, root / filename)
+        (root / "weights.safetensors.index.json").write_text(
+            json.dumps({"weight_map": dict.fromkeys(data, filename)}),
+            encoding="utf-8",
+        )
+        return root
+
+    base_path = save_indexed("base", base)
+    overlay_path = save_indexed("fused", overlay)
+    branch_path = tmp_path / "branch.safetensors"
+    save_file(
+        {
+            name.replace("blocks.", "transformer_blocks.", 1).replace(".attn.vdn.", ".attn."): data
+            for name, data in branch.items()
+        },
+        branch_path,
+    )
+    checkpoint = SimpleNamespace(_branch_file=branch_path, _loras={fused_name: None})
+
+    return model, checkpoint, base_path, overlay_path, fused_name, overlay, branch
+
+
+def test_online_checkpoint_builds_and_stages_unique_projection_weights(tmp_path, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _mark_loaded_linear_methods
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.checkpoint import build_weight_manifest
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+
+    model, checkpoint, base_path, overlay_path, fused_name, overlay, branch = _online_test_checkpoint(
+        tmp_path, monkeypatch
+    )
+    manifest, host = build_weight_manifest(
+        model,
+        checkpoint,
+        base_path,
+        overlay_path,
+        None,
+        {},
+        online_device=torch.device("cpu"),
+    )
+    assert not host
+    assert len(manifest["generated_tensors"]) == 2 * (3 * 9 + 5)
+    resident = {entry["runtime_name"] for entry in manifest["resident_tensors"]}
+    assert "condition_proj.weight_scale" in resident and "condition_proj.bias" in resident
+    grouped = _reorder_grouped_qkv_to_qkv(overlay[fused_name], num_query_groups=2, heads_per_group=1, head_dim=2)
+    torch.testing.assert_close(manifest["generated_tensors"][fused_name], grouped.to(torch.int8).t(), rtol=0, atol=0)
+
+    offload = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    _mark_loaded_linear_methods(model, offload)
+    for layer in model.modules():
+        if isinstance(layer, nn.Linear):
+            assert layer._already_called_process_weights_after_loading
+    offload._validate_checkpoint()
+    offload.gpu_slots = [torch.zeros(offload.max_bytes // 2, dtype=torch.bfloat16) for _ in range(2)]
+    try:
+        for index, block in enumerate(offload.blocks):
+            slot = index % 2
+            with memoryview(offload.gpu_slots[slot].view(torch.uint8).numpy()) as staging:
+                offload._stage_block(block, staging)
+            for entry in block["parameters"]:
+                name = entry["runtime_name"]
+                expected = manifest["generated_tensors"].get(name, branch.get(name))
+                assert torch.equal(offload._block_tensor(entry, slot), expected)
+        peak = offload._host_cache_peak_bytes()
+        original_empty = torch.empty
+        monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: original_empty(*a, **kw))
+        offload._prepare_host_cache(peak)
+        first = offload._host_block(0, 0)
+        pointer = first.view(torch.uint8).data_ptr()
+        position = manifest["blocks"][0]["parameters"][0]["buffer_offset"]
+        assert manifest["generated_tensors"][fused_name].data_ptr() == pointer + position
+        offload.park_device()
+        assert offload._host_block(0, 1) is first
+    finally:
+        offload.deactivate()
+
+
+def test_online_checkpoint_activates_resident_int8_and_bf16(tmp_path, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.checkpoint import build_weight_manifest
+
+    model, checkpoint, base, overlay, *_ = _online_test_checkpoint(tmp_path, monkeypatch)
+    device = torch.device("cpu")
+    manifest, _ = build_weight_manifest(model, checkpoint, base, overlay, None, {}, online_device=device)
+    weight_name = "token_refiner.blocks.0.attn.qkv_proj.weight"
+    weight = model.get_parameter(weight_name)
+    bias = model.get_parameter("condition_proj.bias")
+    weight.weight_loader = object()
+    expected = manifest["generated_tensors"][weight_name]
+    assert weight.is_meta and weight.dtype == torch.int8 and not weight.requires_grad
+    assert bias.is_meta and bias.dtype == torch.bfloat16 and bias.requires_grad
+
+    original_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: original_empty(*a, **kw))
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _: None)
+    monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "0")
+    offload = _AscendVDNWeightOffloader(model, manifest, device, num_slots=2)
+    for _ in range(2):
+        try:
+            offload.activate()
+            loaded = model.get_parameter(weight_name)
+            assert not loaded.is_meta and not loaded.requires_grad
+            assert loaded.weight_loader is weight.weight_loader
+            torch.testing.assert_close(loaded, expected, rtol=0, atol=0)
+            loaded_bias = model.get_parameter("condition_proj.bias")
+            assert loaded_bias.requires_grad
+            torch.testing.assert_close(loaded_bias, torch.arange(4, dtype=torch.bfloat16), rtol=0, atol=0)
+        finally:
+            offload.deactivate()
+        assert model.get_parameter(weight_name) is weight
+        assert model.get_parameter("condition_proj.bias") is bias
 
 
 def test_streamed_adaln_projection_hits_across_two_rounds(monkeypatch) -> None:
@@ -376,6 +766,25 @@ def test_w8a8_projections_share_activation_without_using_legacy_fc1_weight(monke
     assert len(format_casts) == (0 if preconverted_nz else 4)
 
 
+def test_legacy_offline_streaming_resolves_without_sdk(tmp_path) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.vdnh3 import resolve_vdn_mindiesd
+
+    key = "minimax_h3_ascend_vdn_offload"
+    offload = dict(fused_weights_dir=tmp_path / "fused", w8a8_weights_dir=tmp_path / "int8")
+    config = SimpleNamespace(additional_config={key: offload})
+    assert resolve_vdn_mindiesd(config, None, lambda: None, dynamic_video=False) is None
+
+    config.additional_config["minimax_h3_vdn_runtime"] = {"weight_nz": True}
+    with pytest.raises(ValueError, match="minimax_h3_vdn_runtime options require"):
+        resolve_vdn_mindiesd(config, None, lambda: None, dynamic_video=False)
+
+    config.additional_config = {
+        key: dict(fused_weights_dir=offload["fused_weights_dir"], quantization="online_int8"),
+    }
+    with pytest.raises(ValueError, match="online INT8 weight streaming requires"):
+        resolve_vdn_mindiesd(config, None, lambda: None, dynamic_video=False)
+
+
 @pytest.fixture
 def mock_nz_runtime(monkeypatch) -> SimpleNamespace:
     from vllm.model_executor.layers import linear as vllm_linear
@@ -602,6 +1011,164 @@ def test_qbmm_dispatch_preserves_scales_for_nz(
     assert projection.try_qbmm_swiglu(layer, raw) is None
 
 
+@pytest.mark.parametrize("suffix", ["weight", "w8_weight"])
+def test_streamed_eagle_nz_prepares_transposed_slots_and_keeps_nd(
+    monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.file_backed_offload import FileBackedBlockOffloader
+
+    offload = _AscendVDNWeightOffloader.__new__(_AscendVDNWeightOffloader)
+    offload.device = SimpleNamespace(type="npu")
+    offload.copy_stream = nullcontext()
+    offload._nz_probe_passed = True
+    offload._qbmm_swiglu = offload._eagle_swiglu_nz = True
+    offload._frozen_shortconvs = {}
+    offload._pretransposed_fc1 = set()
+    offload._eagle_swiglu_nz_blocks = set()
+    offload.num_slots = 2
+    offload.blocks = [
+        dict(parameters=[dict(runtime_name=f"blocks.{index}.mlp.fc1.{suffix}", dtype="I8", shape=(3, width))])
+        for index, width in enumerate((32, 30, 32))
+    ]
+    projections = [nn.Module() for _ in offload.blocks]
+    source = torch.arange(96, dtype=torch.int8).reshape(3, 32)
+
+    @contextmanager
+    def layer(self, index):
+        yield SimpleNamespace(mlp=SimpleNamespace(fc1=projections[index]))
+
+    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    monkeypatch.setattr(layout, "allocate_nz_weight", lambda shape, dtype, device: torch.empty(shape, dtype=dtype))
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: "Ascend910B4"))
+    )
+    monkeypatch.setattr(torch.ops.mindiesd, "eagle_quant_batch_matmul_swiglu", object(), raising=False)
+    monkeypatch.setattr(FileBackedBlockOffloader, "layer", layer)
+    monkeypatch.setattr(offload, "_block_tensor", lambda *_: source)
+    offload._allocate_nz_slots()
+
+    assert offload._eagle_swiglu_nz_blocks == {0, 2}
+    assert len(offload._nz_slots) == 2
+    assert offload._nz_slots[0]["mlp.fc1"] is not offload._nz_slots[1]["mlp.fc1"]
+    for index in (0, 2):
+        block = offload.blocks[index]
+        offload._prepare_prefetched_weights(block, 0)
+        weight = offload._nz_slots[0]["mlp.fc1"]
+        assert weight.shape == (32, 3)
+        assert torch.equal(weight, source.T)
+        assert offload._prepared_block_tensor(block["parameters"][0], 0) is source
+        with pytest.raises(RuntimeError, match="forward failed"), offload.layer(index):
+            assert projections[index]._eagle_swiglu_weight_nz is weight
+            raise RuntimeError("forward failed")
+        assert not hasattr(projections[index], "_eagle_swiglu_weight_nz")
+        source.add_(1)
+    with offload.layer(1):
+        assert not hasattr(projections[1], "_eagle_swiglu_weight_nz")
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("suffix", ["weight", "w8_weight"])
+def test_streamed_nz_reserves_only_fused_fc1_for_nd(fused, suffix) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _streamed_projection_overlays
+
+    offload = _AscendVDNWeightOffloader.__new__(_AscendVDNWeightOffloader)
+    offload._qbmm_swiglu = fused
+    linear = nn.Linear(16, 32, bias=False, device="meta")
+    linear.tp_size = 1
+    block = SimpleNamespace(get_submodule=lambda _: linear)
+    overlays = _streamed_projection_overlays(
+        SimpleNamespace(blocks=[block]), offline=True, weight_nz=True, qbmm_swiglu=fused
+    )
+    for path in ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"):
+        entry = dict(runtime_name=f"blocks.0.{path}.{suffix}", dtype="I8", shape=(16, 32))
+        nz = not (fused and path == "mlp.fc1")
+        assert offload._nz_projection(entry) == ((path, (16, 32)) if nz else None)
+        assert overlays[f"blocks.0.{path}"].preconverted_nz is nz
+
+
+def test_disabled_eagle_prefetch_needs_no_new_sd_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    offload = _AscendVDNWeightOffloader.__new__(_AscendVDNWeightOffloader)
+    offload.device = torch.device("cpu")
+    offload.copy_stream = nullcontext()
+    offload._nz_probe_passed = True
+    offload._qbmm_swiglu = True
+    offload._eagle_swiglu_nz = False
+    offload._eagle_swiglu_nz_blocks = set()
+    offload._nz_slots = []
+    offload.num_slots = 1
+    source = torch.arange(32, dtype=torch.int8).reshape(2, 16)
+    fc1 = {"runtime_name": "blocks.0.mlp.fc1.weight", "dtype": "I8", "shape": source.shape}
+    fc2 = {**fc1, "runtime_name": "blocks.0.mlp.fc2.weight"}
+    offload.blocks = [{"parameters": [fc1, fc2]}]
+    monkeypatch.setattr(offload, "_block_tensor", lambda *_: source)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", None)
+    offload._prepare_prefetched_weights(offload.blocks[0], 0)
+    assert offload._nz_projection(fc1) is None
+
+    old_layout = SimpleNamespace(
+        allocate_nz_weight=lambda shape, dtype, device: torch.empty(shape, dtype=dtype),
+        nz_weight_bytes=lambda shape, dtype: shape[0] * shape[1] * dtype.itemsize,
+    )
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", old_layout)
+    monkeypatch.setattr(offload, "_probe_weight_nz", lambda: False)
+    offload._nz_probe_passed = None
+    offload._allocate_nz_slots()
+    assert not offload._nz_slots
+    offload._nz_probe_passed = True
+    offload._allocate_nz_slots()
+    offload._prepare_prefetched_weights(offload.blocks[0], 0)
+    assert set(offload._nz_slots[0]) == {"mlp.fc2"}
+    assert torch.equal(offload._nz_slots[0]["mlp.fc2"], source)
+    assert offload._prepared_block_tensor(fc2, 0) is offload._nz_slots[0]["mlp.fc2"]
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_eagle_keeps_nd_when_operator_or_reusable_slot_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    offload = _AscendVDNWeightOffloader.__new__(_AscendVDNWeightOffloader)
+    offload.device = SimpleNamespace(type="npu")
+    offload.copy_stream = nullcontext()
+    offload._nz_probe_passed = True
+    offload._qbmm_swiglu = offload._eagle_swiglu_nz = True
+    offload._eagle_swiglu_nz_blocks = set()
+    offload.num_slots = 1
+    offload.blocks = [
+        {"parameters": [{"runtime_name": f"blocks.{i}.mlp.fc1.weight", "dtype": "I8", "shape": (8, n)}]}
+        for i, n in enumerate((32, 64))
+    ]
+    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    monkeypatch.setattr(layout, "eagle_swiglu_available", lambda _: available)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setattr("logging.Logger.warning_once", lambda *_: None, raising=False)
+    offload._allocate_nz_slots()
+    assert offload._eagle_swiglu_nz is available
+    assert offload._nz_slots == [{}]
+
+
+def test_resident_fused_fc1_stays_nd(monkeypatch, mock_nz_runtime) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import quantized_projection as projection
+
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.qbmm_swiglu_enabled = True
+    model.mlp.fc1 = mock_nz_runtime.linear()
+    model.mlp.fc2 = mock_nz_runtime.linear()
+    converted = []
+    layout = SimpleNamespace(
+        is_nz_weight=lambda _: False,
+        nz_weights_available=lambda _: True,
+        probe_nz_weights=lambda *_: None,
+    )
+    model.mlp.fc1.weight.device = model.mlp.fc2.weight.device = torch.device("meta")
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setattr(projection, "_resident_weight_can_use_nz", lambda _: True)
+    monkeypatch.setattr(projection, "_rebind_resident_weight_nz", converted.append)
+    projection.convert_resident_weights_nz(model)
+    assert len(converted) == 1 and converted[0] is model.mlp.fc2.weight
+
+
 @torch.no_grad()
 def test_projection_cache_explains_cold_warm_invalidation_and_budget(monkeypatch) -> None:
     import vllm.distributed as parallel
@@ -624,3 +1191,46 @@ def test_projection_cache_explains_cold_warm_invalidation_and_budget(monkeypatch
         cache.project("third", unversioned, x, lambda: unversioned(x))
     assert cache.miss_reasons == {"absent": 2, "signature_changed": 1, "hook": 1, "unversioned": 1}
     assert sum(cache.miss_reasons.values()) == cache.misses
+
+
+def test_streamed_nz_uses_nd_for_incompatible_slot_shapes(monkeypatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3 import ascend_vdn_offload as module
+
+    offload = _AscendVDNWeightOffloader.__new__(_AscendVDNWeightOffloader)
+    offload.device = torch.device("meta")
+    offload.copy_stream = nullcontext()
+    offload._nz_slots = []
+    offload._nz_probe_passed = None
+    offload.num_slots = 2
+    warnings = []
+    probes = []
+
+    def entry(index, projection, shape):
+        return dict(runtime_name=f"blocks.{index}.{projection}.w8_weight", dtype="I8", shape=shape)
+
+    offload.blocks = [
+        dict(parameters=[entry(0, "attn.out_proj", (4, 4)), entry(0, "mlp.fc1", (3, 8))]),
+        dict(parameters=[entry(1, "attn.out_proj", (4, 4)), entry(1, "mlp.fc1", (3, 10))]),
+    ]
+    layout = SimpleNamespace(
+        allocate_nz_weight=lambda shape, dtype, device: torch.empty(shape, dtype=dtype),
+        nz_weight_bytes=lambda shape, _: shape[0] * shape[1],
+        nz_weights_available=lambda _: False,
+        probe_nz_weights=lambda *args: probes.append(args),
+    )
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setattr(module.logger, "warning_once", lambda *args: warnings.append(args), raising=False)
+    offload._allocate_nz_slots()
+    assert not offload._nz_slots and not probes
+
+    layout.nz_weights_available = lambda _: True
+    offload._nz_probe_passed = None
+    offload._allocate_nz_slots()
+    offload._allocate_nz_slots()
+    assert len(probes) == 1 and len(warnings) == 3
+    assert [list(slot) for slot in offload._nz_slots] == [["attn.out_proj"], ["attn.out_proj"]]
+    assert offload._nz_slots[0]["attn.out_proj"] is not offload._nz_slots[1]["attn.out_proj"]
+
+    fallback = torch.ones(3, 8, dtype=torch.int8)
+    monkeypatch.setattr(offload, "_block_tensor", lambda *_: fallback)
+    assert offload._prepared_block_tensor(offload.blocks[0]["parameters"][1], 0) is fallback

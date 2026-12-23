@@ -952,7 +952,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,
-            quant_config,
+            None if getattr(quant_config, "vdn_streamed_projections_only", False) else quant_config,
             expand_ratio=6,
             modality_num=MINIMAX_H3_ADALN_MODALITY_NUM,
             prefix=f"{prefix}.adaln_proj",
