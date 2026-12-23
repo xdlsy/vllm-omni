@@ -10,7 +10,11 @@ _FRACTAL_NZ = 29
 
 
 class AscendW8A8Projection(nn.Module):
-    """Single-rank bias-free projection with per-token activation scales."""
+    """Consume a prepared [input, output] int8 matrix and one scale per output.
+
+    The exporter groups Q, K, V before quantization. FC1 uses native gate/up
+    order. Reordering either tensor here would break its channel alignment.
+    """
 
     def __init__(self, linear: nn.Module) -> None:
         super().__init__()

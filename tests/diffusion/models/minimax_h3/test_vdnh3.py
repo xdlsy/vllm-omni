@@ -284,72 +284,45 @@ def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides,
         ckpt.check_serving_contract(partition=partition, od_config=_serving_config(task_type, **overrides))
 
 
-def _ascend_weight_streaming_config(root, partition="ref2va", *, additional=None, parallel_config=None, **overrides):
-    return _serving_config(
-        partition,
-        parallel_config=parallel_config or SimpleNamespace(ulysses_degree=8),
-        enforce_eager=True,
-        additional_config={
-            "minimax_h3_ascend_vdn_offload": {
-                "fused_weights_dir": str(root / "fused"),
-                "w8a8_weights_dir": str(root / "int8"),
-            },
-            **(additional or {}),
-        },
-        **overrides,
-    )
-
-
 @pytest.mark.parametrize(
-    ("is_npu", "partition", "ulysses", "tp"),
-    [(False, "ref2va", 8, 1), (True, "fl2va", 8, 1), (True, "ref2va", 1, 1), (True, "ref2va", 8, 2)],
-)
-def test_vdn_weight_streaming_requires_ascend_ref2va_sp8_tp1(tmp_path, monkeypatch, is_npu, partition, ulysses, tp):
-    _write_artifact(tmp_path)
-    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
-    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: is_npu)
-    config = _ascend_weight_streaming_config(
-        tmp_path, partition, parallel_config=SimpleNamespace(ulysses_degree=ulysses, tensor_parallel_size=tp)
-    )
-
-    with pytest.raises(ValueError, match="requires native Ref2VA with SP8 and DiT TP1"):
-        ckpt.check_serving_contract(partition=partition, od_config=config)
-
-
-@pytest.mark.parametrize(
-    "transport",
-    [{"ulysses_mode": "advanced_uaa"}, {"ulysses_a2a_backend": "copy_engine"}, {"ulysses_overlap_chunks": 2}],
-)
-def test_vdn_weight_streaming_requires_strict_unchunked_ulysses(tmp_path, monkeypatch, transport):
-    _write_artifact(tmp_path)
-    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
-    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
-    config = _ascend_weight_streaming_config(tmp_path, parallel_config=SimpleNamespace(ulysses_degree=8, **transport))
-
-    with pytest.raises(ValueError, match="strict Ulysses with unchunked HCCL"):
-        ckpt.check_serving_contract(partition="ref2va", od_config=config)
-
-
-@pytest.mark.parametrize(
-    ("additional", "overrides", "error"),
+    ("settings", "error"),
     [
-        ({}, {}, None),
-        ({}, {"enable_cpu_offload": True}, "another DiT weight owner"),
-        ({"minimax_h3_file_backed_offload": True}, {}, "another DiT weight owner"),
-        ({}, {"step_execution": True}, "full-request execution"),
-        ({}, {"streaming_output": True}, "full-request execution"),
+        ({}, None),
+        ({"npu": False}, "native Ref2VA"),
+        ({"partition": "fl2va"}, "native Ref2VA"),
+        ({"ulysses_degree": 1}, "SP8"),
+        ({"tensor_parallel_size": 2}, "TP1"),
+        ({"ulysses_mode": "advanced_uaa"}, "strict Ulysses"),
+        ({"ulysses_a2a_backend": "copy_engine"}, "strict Ulysses"),
+        ({"ulysses_overlap_chunks": 2}, "strict Ulysses"),
+        ({"enable_cpu_offload": True}, "another DiT weight owner"),
+        ({"minimax_h3_file_backed_offload": True}, "another DiT weight owner"),
+        ({"step_execution": True}, "full-request execution"),
+        ({"streaming_output": True}, "full-request execution"),
     ],
 )
-def test_vdn_weight_streaming_validates_execution_and_ownership(tmp_path, monkeypatch, additional, overrides, error):
+def test_vdn_streaming_contract(tmp_path, monkeypatch, settings, error):
     _write_artifact(tmp_path)
     ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
-    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
-    config = _ascend_weight_streaming_config(tmp_path, additional=additional, **overrides)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: settings.get("npu", True))
+    partition = settings.get("partition", "ref2va")
+    config = _serving_config(partition, enforce_eager=True)
+    config.parallel_config.ulysses_degree = 8
+    config.additional_config = {
+        "minimax_h3_ascend_vdn_offload": dict(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path)
+    }
+    for key, value in settings.items():
+        if key.startswith(("ulysses_", "tensor_parallel_")):
+            setattr(config.parallel_config, key, value)
+        elif key.startswith("minimax_"):
+            config.additional_config[key] = value
+        elif key not in ("partition", "npu"):
+            setattr(config, key, value)
     if error is None:
-        ckpt.check_serving_contract(partition="ref2va", od_config=config)
+        assert ckpt.check_serving_contract(partition=partition, od_config=config).num_slots == 3
     else:
         with pytest.raises(ValueError, match=error):
-            ckpt.check_serving_contract(partition="ref2va", od_config=config)
+            ckpt.check_serving_contract(partition=partition, od_config=config)
 
 
 def test_vdn_uses_only_target_video_from_mixed_native_packing():
