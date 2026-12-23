@@ -78,7 +78,14 @@ and its matching operator on Ascend 910B with CANN 8.5 or later. Use
 needs no selector patch. The unified kernel accepts and returns BF16 video
 features and supports both PyTorch determinism settings. Stream capture is
 unsupported. FLA-NPU requires short convolution on both K and V or neither.
-Laser and Eagle also require the corresponding MindIE-SD custom operators.
+Laser and Eagle require a MindIE-SD build exporting
+`validate_window_backend` and `vdn_window_attention` from
+`mindiesd.layers.flash_attn`, plus the corresponding custom operators.
+The native window path passes the packed query groups, including any
+non-video suffix, to those operators. Native Flash Attention still runs
+without MindIE-SD. The optional quantized SwiGLU path requires
+`mindiesd.layers.vdn_weight_layout.try_int8_swiglu`. Upgrade MindIE-SD
+before enabling these paths.
 
 Use the same command as above with `--enforce-eager`. Replace the backend
 flag with this DiT-specific configuration for the Flash Attention baseline:

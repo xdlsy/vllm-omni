@@ -13,6 +13,13 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+def _install_ops(monkeypatch, ops):
+    sdk = pytest.importorskip("mindiesd.layers.flash_attn.vdn_attn_ops")
+    monkeypatch.setattr(sdk, "custom_ops", ops)
+    monkeypatch.setattr(sdk, "is_npu_available", lambda: False)
+    monkeypatch.setattr(sdk, "is_a5_device", lambda: False)
+
+
 def _reference(q, k, v, window, scale):
     rows = torch.arange(window.used)
     frame = (rows - window.video_start) // window.tokens_per_frame
@@ -76,7 +83,7 @@ def test_exact_window_with_global_audio_ref_and_mixed_tail_blocks(monkeypatch, p
     rng = torch.Generator().manual_seed(0)
     q, k, v = [torch.randn(1, 41, 2, 128, generator=rng).bfloat16() for _ in range(3)]
     ops = SimpleNamespace(eagle_block_sparse_attention=_eagle, laser_attention=_laser)
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: ops)
+    _install_ops(monkeypatch, ops)
     result = vdnh3_npu.vdn_window_attention_npu(
         q, k, v, window, provider=provider, softmax_scale=0.07, sparsity=0, laser_input_scale=4
     )
@@ -97,7 +104,7 @@ def test_eagle_prunes_unprotected_keys(monkeypatch):
         masks.append(kwargs["block_sparse_mask"])
         return _eagle(query, key, value, **kwargs)
 
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=capture))
+    _install_ops(monkeypatch, SimpleNamespace(eagle_block_sparse_attention=capture))
     actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, sparsity=0.9)
     assert masks[0].all() and masks[1].all()
     assert masks[5].flatten().tolist() == [1, 1, 0, 0, 1, 0, 1, 1, 1]
@@ -129,7 +136,7 @@ def test_eagle_full_cover_disables_pruning(monkeypatch):
         masks.append(kwargs["block_sparse_mask"])
         return _eagle(query, key, value, **kwargs)
 
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=capture))
+    _install_ops(monkeypatch, SimpleNamespace(eagle_block_sparse_attention=capture))
     actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, sparsity=0.8)
     assert len(masks) == 1 and masks[0].all()
     torch.testing.assert_close(actual, _reference(q, k, v, window, 0.07))
@@ -148,7 +155,7 @@ def test_laser_recovers_fp16_value_overflow_and_retries_scores(monkeypatch):
             return None, torch.full_like(query, float("nan"))
         return _laser(query, key, value, **kwargs)
 
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=inject_overflow))
+    _install_ops(monkeypatch, SimpleNamespace(laser_attention=inject_overflow))
     out = vdnh3_npu.vdn_window_attention_npu(q, q, v, window, provider="laser", softmax_scale=0.125)
     assert scales == [0.125, 0.25]
     torch.testing.assert_close(out, v)
@@ -164,7 +171,7 @@ def test_laser_persistent_overflow_raises(monkeypatch):
         scales.append(kwargs["scale_value"])
         return None, torch.full_like(query, float("nan"))
 
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=nonfinite))
+    _install_ops(monkeypatch, SimpleNamespace(laser_attention=nonfinite))
     with pytest.raises(FloatingPointError, match="Laser"):
         vdnh3_npu.vdn_window_attention_npu(
             q, q, q, window, provider="laser", softmax_scale=0.125, laser_input_scale=256
@@ -176,7 +183,7 @@ def test_laser_persistent_overflow_raises(monkeypatch):
 def test_laser_does_not_reuse_values_across_forwards(monkeypatch):
     window = VDNLayout(4, 0, 0, 1, 1, 4, 1, 1)
     q = torch.ones(1, 6, 1, 128, dtype=torch.bfloat16)
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=_laser))
+    _install_ops(monkeypatch, SimpleNamespace(laser_attention=_laser))
 
     for fill in (1, 3):
         v = torch.full_like(q, fill)
@@ -208,8 +215,28 @@ def test_laser_reuses_aligned_dense_keys_and_excludes_padding(monkeypatch, used)
             assert not value[:, :, -padding:].count_nonzero()
         return _laser(query, key, value, **kwargs)
 
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=capture))
+    _install_ops(monkeypatch, SimpleNamespace(laser_attention=capture))
     actual = vdnh3_npu.vdn_window_attention_npu(query, key, value, window, provider="laser", softmax_scale=0.125)
     torch.testing.assert_close(actual, _reference(query, key, value, window, 0.125), rtol=0.01, atol=0.0078125)
     assert len(banks) == 5
     assert all(first.data_ptr() == second.data_ptr() for first, second in zip(banks[0], banks[1], strict=True))
+
+
+def test_window_adapter_preserves_suffix_without_sdk(monkeypatch):
+    window = VDNLayout(17, 2, 3, 3, 1, 4, 1, 0, "none")
+    q = torch.zeros(1, 20, 2, 8, dtype=torch.bfloat16)
+    calls = []
+
+    def execute(query, key, value, groups, used, **kwargs):
+        assert query.shape == q.shape[1:]
+        assert query.data_ptr() == q.data_ptr()
+        assert used == 17
+        assert kwargs["protected_columns"] == [(0, 3), (15, 17)]
+        assert sum(stop - start for start, stop, _ in groups) == used
+        calls.append(kwargs["backend"])
+        return query
+
+    monkeypatch.setattr(vdnh3_npu, "_window_sdk", lambda: (None, execute))
+    result = vdnh3_npu.vdn_window_attention_npu(q, q, q, window, provider="eagle_bsa", softmax_scale=0.5)
+    assert calls == ["eagle_bsa"]
+    assert result.shape == q.shape

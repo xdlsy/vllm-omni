@@ -63,6 +63,18 @@ def attach_offload(model: nn.Module, offload: FileBackedBlockOffloader) -> None:
         rollback.pop_all()
 
 
+def _short_conv_cache(attn: nn.Module, *, frozen: bool = False) -> nn.Module | None:
+    """Use the SDK cache lifecycle API, with a fallback for older layers."""
+    lookup = getattr(attn, "short_conv_cache", None)
+    if callable(lookup):
+        return lookup(frozen=frozen)
+    options = getattr(attn, "options", None)
+    if frozen and (getattr(attn, "sp_size", None) != 8 or getattr(options, "linear_backend", None) != "fla_npu"):
+        return None
+    branch = getattr(getattr(attn, "vdn", None), "linear_attention", None)
+    return getattr(branch, "short_conv", None)
+
+
 class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
     _qbmm_swiglu: bool = False
     _eagle_swiglu_nz: bool = False
@@ -100,10 +112,7 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         selected = {}
         for index, (layer, block) in enumerate(zip(self.layers, self.blocks, strict=True)):
             attn = getattr(layer, "attn", None)
-            options = getattr(attn, "options", None)
-            if getattr(attn, "sp_size", None) != 8 or getattr(options, "linear_backend", None) != "fla_npu":
-                continue
-            short_conv = attn.vdn.linear_attention.short_conv
+            short_conv = _short_conv_cache(attn, frozen=True)
             if not all(
                 callable(getattr(short_conv, method, None))
                 for method in (
@@ -216,7 +225,7 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
             int(entry["runtime_name"].split(".", 2)[1]) for entry in entries if ".short_conv." in entry["runtime_name"]
         }
         for index in indices:
-            short_conv = self.layers[index].attn.vdn.linear_attention.short_conv
+            short_conv = _short_conv_cache(self.layers[index].attn)
             clear = getattr(short_conv, "clear_slot_frontend_cache", None)
             if not callable(clear):
                 clear = getattr(short_conv, "clear_frontend_cache", None)
