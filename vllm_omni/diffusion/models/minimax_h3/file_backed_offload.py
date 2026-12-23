@@ -94,14 +94,16 @@ class FileBackedBlockOffloader:
         self.cache: BlockCache | None = None
         self.stats = {"bytes_read": 0, "blocks_read": 0, "read_seconds": 0.0, "h2d_bytes": 0}
 
+    def _handle(self, shard: str) -> FileIO:
+        if shard not in self.handles:
+            self.handles[shard] = FileIO(self.root / shard, "rb")
+        return self.handles[shard]
+
     def _read_into(self, source: dict, target: memoryview, offset: int = 0) -> None:
         # Release every view on failure too: a traceback must not keep a whole
         # pinned slot alive after deactivate() discards the owning tensors.
         with target:
-            shard = source["shard"]
-            if shard not in self.handles:
-                self.handles[shard] = FileIO(self.root / shard, "rb")
-            handle = self.handles[shard]
+            handle = self._handle(source["shard"])
             handle.seek(source["file_offset"] + offset)
             done = 0
             started = time.perf_counter()
@@ -127,6 +129,9 @@ class FileBackedBlockOffloader:
         for entry in entries:
             self._bind_tensor(entry, self._offloaded_tensors[entry["runtime_name"]])
 
+    def _convert_weight_layout(self, entry: dict, storage: torch.Tensor) -> None:
+        """Apply an adapter's in-place layout conversion on the copy stream."""
+
     def _load_resident_tensors(self) -> None:
         assert self.copy_stream is not None
         copy_pending = False
@@ -148,6 +153,7 @@ class FileBackedBlockOffloader:
                                 destination_offset + offset : destination_offset + offset + size
                             ].copy_(self.cpu_slots[0].view(torch.uint8)[:size], non_blocking=True)
                             copy_pending = True
+                    self._convert_weight_layout(entry, storage)
                     self._bind_tensor(entry, storage)
                 finally:
                     del storage
@@ -189,12 +195,17 @@ class FileBackedBlockOffloader:
             self.deactivate()
             raise
 
-    def _stage_block(self, block: dict, staging: memoryview) -> None:
+    @staticmethod
+    def _spans(block: dict) -> Generator[tuple[str, dict, int], None, None]:
         for entry in block["parameters"]:
             row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
             for source in entry["sources"]:
                 start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
-                self._read_into(source, staging[start : start + source["bytes"]])
+                yield entry["runtime_name"], source, start
+
+    def _stage_block(self, block: dict, staging: memoryview) -> None:
+        for _, source, start in self._spans(block):
+            self._read_into(source, staging[start : start + source["bytes"]])
 
     def begin_step(self, step: int, remaining: int, *, workspace: int | None = None) -> None:
         """Only the repeated DiT calls participate in weight caching."""
@@ -236,6 +247,8 @@ class FileBackedBlockOffloader:
             if weights is self.gpu_slots[slot] and compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
             weights[:size].copy_(staging, non_blocking=True)
+            for entry in block["parameters"]:
+                self._convert_weight_layout(entry, self._block_tensor(entry, weights))
             ready.record(self.copy_stream)
         self.h2d_done[slot] = ready
         self.stats["h2d_bytes"] += block["bytes"]
