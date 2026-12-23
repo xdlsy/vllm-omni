@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_config import AscendVDNOffloadConfig
+from vllm_omni.diffusion.models.minimax_h3.vdn_offload import AscendVDNOffloadConfig
 from vllm_omni.diffusion.models.minimax_h3.file_backed_offload import FileBackedBlockOffloader
 from vllm_omni.diffusion.models.minimax_h3.offload_manifest import make_tensor_entry, read_weight_sources
 
@@ -20,7 +20,7 @@ def test_staged_projection_preserves_output_channels(projection, monkeypatch):
     import sys
     from types import SimpleNamespace
 
-    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.quantized_projection import AscendW8A8Projection
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
 
     raw = torch.arange(18, dtype=torch.int8).view(6, 3)
@@ -61,7 +61,7 @@ def test_staged_projection_preserves_output_channels(projection, monkeypatch):
 
 
 def test_file_backed_hooks_unwind_on_failed_block():
-    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.offloader import attach_offload
+    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import attach_offload
 
     class Block(nn.Module):
         def forward(self, value, *, fail):
@@ -112,7 +112,7 @@ def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
     import os
     from threading import get_ident
 
-    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.offloader import _AscendVDNWeightOffloader
+    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import VDNBlockOffloader
 
     original = getattr(os, "preadv", None)
     model = nn.Module()
@@ -140,7 +140,7 @@ def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
     entries[1]["buffer_offset"] = 12
     layer = dict(bytes=16, parameters=entries)
     manifest = dict(blocks=[layer], model_path=tmp_path, resident_tensors=[])
-    offloader = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    offloader = VDNBlockOffloader(model, manifest, torch.device("cpu"), num_slots=2)
     reader_threads = set()
 
     def read_two_bytes(fd, buffers, offset):

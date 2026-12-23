@@ -56,7 +56,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-from .ascend_vdn_config import AscendVDNOffloadConfig
+from .vdn_offload import AscendVDNOffloadConfig
 from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
 
 if TYPE_CHECKING:
