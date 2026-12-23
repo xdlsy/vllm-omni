@@ -14,6 +14,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+from vllm_omni.diffusion.layers import custom_op
+from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as transformer
 from vllm_omni.diffusion.models.minimax_h3 import vdnh3
@@ -341,6 +343,58 @@ def test_forward_projects_once_and_returns_the_sdk_tensor(sdk, window):
     assert layer.options["window_backend"] == "flash_attn"
 
 
+def test_h3_window_fusion_admits_only_standard_npu_norm_dispatch(sdk, window, monkeypatch):
+    class QKV(Linear):
+        def __init__(self, *, hidden_size, head_size, total_num_heads, total_num_kv_heads, **kwargs):
+            super().__init__(hidden_size, 3 * total_num_heads * head_size, **kwargs)
+            self.num_heads = total_num_heads
+            self.num_kv_heads = total_num_kv_heads
+
+    monkeypatch.setattr(blocks, "QKVParallelLinear", QKV)
+    monkeypatch.setattr(blocks, "RowParallelLinear", Linear)
+    monkeypatch.setattr(blocks, "RotaryEmbedding", lambda **kwargs: nn.Identity())
+    monkeypatch.setattr(blocks, "build_attention", lambda **kwargs: old_layer().attention)
+    monkeypatch.setattr(
+        custom_op,
+        "current_omni_platform",
+        SimpleNamespace(is_rocm=lambda: False, is_cuda=lambda: False, is_npu=lambda: True),
+    )
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=object()))
+    monkeypatch.setattr(sdk, "get_sp_window_return_group", lambda: None)
+    monkeypatch.setattr(SDKLayer, "_window_rms_norms_are_standard", lambda self: False, raising=False)
+    monkeypatch.setattr(SDKLayer, "forward", lambda self, *args, **kwargs: self._window_rms_norms_are_standard())
+    arch = SimpleNamespace(
+        hidden_size=HIDDEN, num_attention_heads=HEADS, attention_head_dim=DIM, qk_norm_eps=1e-5, rope_inv_freq_len=1
+    )
+    old = blocks.MiniMaxH3Attention(arch, None, prefix="blocks.0.attn")
+    old.attention._schedule_candidate_checks[-1] = old._vsa_candidate_needs_gate
+    runtime = resolve("fla_npu", minimax_h3_vdn_runtime={"fused_window_qkv": True})
+    layer = install(runtime, old)
+    assert layer.options["parallel"]["fused_window_qkv"] is True
+    layer.options = SimpleNamespace(qk_norm_eps=arch.qk_norm_eps)
+    x = torch.zeros(ROWS // 2, HIDDEN, dtype=torch.bfloat16)
+
+    assert type(layer.q_norm) is type(layer.k_norm) is RMSNorm
+    assert layer.q_norm is old.q_norm and layer.k_norm is old.k_norm
+    assert layer(x, **packed(window)) is True
+    with monkeypatch.context() as state:
+        state.setattr(layer.q_norm, "_forward_method", layer.q_norm.forward_native)
+        assert layer(x, **packed(window)) is False
+    with monkeypatch.context() as state:
+        state.delattr(layer.q_norm, "_forward_method")
+        assert layer(x, **packed(window)) is False
+    with monkeypatch.context() as state:
+        state.setattr(layer.k_norm, "forward", lambda value: value)
+        assert layer(x, **packed(window)) is False
+    with monkeypatch.context() as state:
+        state.setattr(layer.k_norm, "variance_epsilon", 1e-4)
+        assert layer(x, **packed(window)) is False
+    layer.k_norm = nn.Identity()
+    assert layer(x, **packed(window)) is False
+
+
 def test_forward_reads_the_replaced_projections(sdk, window):
     layer = install(resolve("torch"))
 
@@ -399,16 +453,29 @@ def test_schedule_check_rejects_another_window_at_startup(sdk, scheduled):
     assert "configured VDNH3_ATTN window" in check(SimpleNamespace(backend_cls=VDN, spec=scheduled))
 
 
-def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch):
+@pytest.mark.parametrize("sp_size", [2, 4, 8])
+def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, monkeypatch, sp_size):
     group = object()
-    monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 2)
+    monkeypatch.setitem(globals(), "HEADS", 8)
+    monkeypatch.setitem(globals(), "HIDDEN", 8 * DIM)
+    monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: sp_size)
     monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=group))
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
-    runtime = resolve("fla_npu")
-    assert runtime.sp_size == 2 and runtime.parallel == {"tp_group": None, "ulysses_group": group}
+    runtime = resolve("fla_npu", dynamic_video=True, **OFFLOAD)
+    assert runtime.sp_size == sp_size and runtime.parallel == {"tp_group": None, "ulysses_group": group}
     layer = install(runtime)
     assert layer.attention.skip_sequence_parallel
-    x = torch.zeros(ROWS // 2, HIDDEN, dtype=torch.bfloat16)
-    assert layer(x, **packed(window)) is layer.sentinel
-    with pytest.raises(ValueError, match="one complete VDN window"):
-        layer(x, **packed(window, packed_total=ROWS * 2))
+    for frames, height, width in [(2, 2, 3), (3, 2, 4)]:
+        used = 4 + frames * height * width + 3
+        total = (used + sp_size - 1) // sp_size * sp_size
+        window = VDNLayout(used, 3, 4, frames, height, width, 2, 1, "both")
+        x = torch.zeros(total // sp_size, HIDDEN, dtype=torch.bfloat16)
+        kwargs = packed(
+            window, rope_table=torch.zeros(total, 6, dtype=torch.bfloat16),
+            cu_seqlens=torch.tensor([0, total]), packed_total=total,
+        )
+        assert layer(x, **kwargs) is layer.sentinel
+        assert [tuple(t.shape) for t in layer.calls[-1][1:4]] == [(total // sp_size, HEADS, DIM)] * 3
+        assert layer.calls[-1][-1]["grid"] == (frames, height, width)
+        with pytest.raises(ValueError, match="one complete VDN window"):
+            layer(x, **(kwargs | {"packed_total": total + sp_size}))

@@ -1498,6 +1498,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 if needs_device_move:
                     module.to(module_device)
 
+        postprocess = getattr(model, "postprocess_loaded_weights", None)
+        if callable(postprocess):
+            postprocess()
+
     def load_weights(
         self,
         model: nn.Module,

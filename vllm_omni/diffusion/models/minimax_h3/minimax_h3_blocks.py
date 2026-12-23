@@ -682,6 +682,8 @@ class MiniMaxH3Attention(nn.Module):
 
 
 class MiniMaxH3MLP(nn.Module):
+    qbmm_swiglu_enabled: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -713,11 +715,17 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
-            hidden = fc1_swiglu(x, self.fc1.weight)
-        else:
-            hidden, _ = self.fc1(x)
-            hidden = self.act_fn(hidden)
+        hidden = None
+        if self.qbmm_swiglu_enabled:
+            from .ascend_vdn_offload.quantized_projection import try_qbmm_swiglu
+
+            hidden = try_qbmm_swiglu(self.fc1, x)
+        if hidden is None:
+            if self._fuse_fc1_swiglu(x):
+                hidden = fc1_swiglu(x, self.fc1.weight)
+            else:
+                hidden, _ = self.fc1(x)
+                hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
 
@@ -764,6 +772,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
+        self.streamed_weight_identity: object | None = None
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
@@ -854,14 +863,31 @@ class MiniMaxH3AdalnProj(nn.Module):
         if self._offload_weights and self._weight_stager is None:
             self._prepare_weight_stager(t_emb.device)
 
+        cache = self._adaln_cache
+        prepare_first = self._offload_weights and cache is not None and cache.prepare_offload_signature
+
         def project() -> torch.Tensor:
-            self._prepare_weight_stager(t_emb.device)
+            if self._offload_weights and not prepare_first:
+                self._prepare_weight_stager(t_emb.device)
             return self._project_many((t_emb,))[0]
+
+        identity = self.streamed_weight_identity
+        if prepare_first:
+            self._prepare_weight_stager(t_emb.device)
+            stable_signature = self._host_signature
+        else:
+            stable_signature = None if identity is None else (identity, id(self.linear), t_emb.device, t_emb.dtype)
 
         return (
             project()
-            if self._adaln_cache is None
-            else self._adaln_cache.project(self._cache_name, self.linear, t_emb, project)
+            if cache is None
+            else cache.project(
+                self._cache_name,
+                self.linear,
+                t_emb,
+                project,
+                stable_signature=stable_signature,
+            )
         )
 
     @torch.compiler.disable
