@@ -35,7 +35,7 @@ from __future__ import annotations
 import functools
 import inspect
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +59,7 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 from .ascend_vdn_config import AscendVDNOffloadConfig
-from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
+from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -395,6 +395,46 @@ class VDNCheckpoint:
 # --------------------------------------------------------------------------
 
 
+VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
+VDN_LINEAR_BACKENDS = ("torch", "fla_npu")
+
+
+def resolve_vdn_mindiesd(
+    od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any], *, dynamic_video: bool
+) -> Any | None:
+    """Runtime options that hand VDN to MindIE-SD, or None for the in-tree VDN path.
+
+    An explicit ``minimax_h3_vdn_mindiesd`` is validated here and never falls back: a
+    missing VDN checkpoint, an unsupported combination or a missing SDK raises. ``arch``
+    is read only for an explicit switch.
+    """
+    additional = getattr(od_config, "additional_config", None) or {}
+    linear = additional.get(VDN_MINDIESD)
+    if linear is None:
+        return None
+    if linear not in VDN_LINEAR_BACKENDS:
+        raise ValueError(f"{VDN_MINDIESD} must be one of {VDN_LINEAR_BACKENDS}, got {linear!r}")
+    if checkpoint is None:
+        raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
+    if linear == "fla_npu" and not current_omni_platform.is_npu():
+        raise ValueError(f"{VDN_MINDIESD}='fla_npu' requires an Ascend NPU")
+    if linear != "fla_npu" and (dynamic_video or AscendVDNOffloadConfig.from_additional_config(additional)):
+        raise ValueError(f"minimax_h3_vdn_dynamic_video and Ascend VDN weight streaming need {VDN_MINDIESD}='fla_npu'")
+    try:
+        from .vdn_mindiesd import MindIEVDN
+    except ImportError as exc:
+        raise ImportError(
+            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with mindiesd.layers.flash_attn.VDNAttention: {exc}"
+        ) from exc
+    return MindIEVDN.from_config(
+        checkpoint.config,
+        arch(),
+        linear_backend=linear,
+        spec=_resolve_dit_attention_spec(od_config),
+        dynamic_video=dynamic_video,
+    )
+
+
 def _column(in_features: int, out_features: int, *, bias: bool, prefix: str) -> ColumnParallelLinear:
     """Head-major outputs: tensor parallelism takes this rank's heads."""
     return ColumnParallelLinear(
@@ -588,22 +628,15 @@ def _load_npu_vdn_frontend(*, dynamic_video: bool = False):
             "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
         ) from e
     parameters = inspect.signature(vdn_forward_from_features).parameters
-    if "fuse_frontend" in parameters:
-        if "dynamic_video" in parameters:
-            return functools.partial(vdn_forward_from_features, fuse_frontend=False, dynamic_video=dynamic_video)
-        if not dynamic_video:
-            return functools.partial(vdn_forward_from_features, fuse_frontend=False)
+    if "fuse_frontend" not in parameters:
+        return vdn_forward_from_features
+    if "dynamic_video" in parameters:
+        return functools.partial(vdn_forward_from_features, fuse_frontend=False, dynamic_video=dynamic_video)
     if dynamic_video:
         raise ImportError(
             "minimax_h3_vdn_dynamic_video requires FLA-NPU with the fuse_frontend and dynamic_video options"
         )
-
-    def call_legacy_frontend(*args, **kwargs):
-        if torch.are_deterministic_algorithms_enabled():
-            raise RuntimeError("Deterministic Ascend VDN requires FLA-NPU with the fuse_frontend option")
-        return vdn_forward_from_features(*args, **kwargs)
-
-    return call_legacy_frontend
+    return functools.partial(vdn_forward_from_features, fuse_frontend=False)
 
 
 class VDNLinearBranch(nn.Module):
@@ -615,6 +648,8 @@ class VDNLinearBranch(nn.Module):
         if current_omni_platform.is_npu():
             if config.bridge != "alpha" or head_dim != 128:
                 raise ValueError("VDN-H3 on Ascend requires the alpha bridge and head_dim=128")
+            if config.short_conv and set(config.short_conv) != {"k", "v"}:
+                raise ValueError("VDN-H3 on Ascend requires short_conv to be off or exactly ('k', 'v')")
             self._npu_frontend = _load_npu_vdn_frontend(dynamic_video=config.npu_dynamic_video)
         local_heads = heads // get_tensor_model_parallel_world_size()
         self.config = config
@@ -731,11 +766,14 @@ class VDNLinearBranch(nn.Module):
             )
             clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
             text_k, text_v, text_beta = text if text is not None else (None, None, None)
+            video_beta = video_beta.contiguous()
+            if video_beta.data_ptr() % 32:
+                video_beta = video_beta.clone()
             frontend_inputs = (
                 raw_frames(q),
                 raw_frames(k),
                 raw_frames(v),
-                video_beta.contiguous(),
+                video_beta,
                 torch.tensor(clipped, dtype=torch.int64, device="cpu"),
             )
             frontend_options = dict(

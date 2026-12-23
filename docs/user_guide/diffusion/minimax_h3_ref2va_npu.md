@@ -18,7 +18,8 @@ describes the attention window and provider choices.
 - A vLLM-Omni installation with the Ascend VDN integration, a compatible
     CANN and `torch_npu` stack, and Ascend Triton.
 - The [FLA-NPU VDN frontend](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
-    and matching operators. Install MindIE-SD's Laser operator for this example
+    at [revision a1d5e6b](https://github.com/juyangokok/flash-linear-attention-npu/commit/a1d5e6bfb61ba7a3de46c609a53c9706f1c43766)
+    and its matching VDN operator. Install MindIE-SD's Laser operator for this example
     and expose the matching custom operator directories to every worker.
 - A local [MiniMax-H3 checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3).
     Set `MODEL_DIR` to the root containing `model_index.json` and `Ref2VA/`.
@@ -47,19 +48,24 @@ Set `API_PORT` to an available port. Use `--additional-config` to select the
 prepared overlays. `num_slots` accepts 2 or 3 and defaults to 3. Every rank
 must be able to read the checkpoint and overlays.
 
-For dynamic single-kernel video or deterministic VDN execution, build FLA-NPU from
-[revision c4ebf60](https://github.com/flashserve/flash-linear-attention-npu/commit/c4ebf60ee5919eb59b05d760a665fd432b25fd98)
-with the [frontend selector patch](gh-file:tools/ascend/vdn/fla_npu_vdn_video_only.patch)
-and install the matching native operators. In the FLA-NPU checkout, apply
-the patch with `git apply --ignore-space-change /path/to/fla_npu_vdn_video_only.patch`
-before building the wheel.
+Build FLA-NPU on Ascend 910B with CANN 8.5 or later. Set
+`FLA_NPU_OPS=vdn_forward` during the build to select the VDN operator.
+Install the matching wheel and device library on every worker. The pinned
+revision needs no selector patch and requires eager execution.
 
-Set the top-level `minimax_h3_vdn_dynamic_video` key in `--additional-config`
-to `true` to select the dynamic video kernel when the device and tensor layout
-are supported. The key defaults to `false`. The dynamic video dispatch works
-with either PyTorch deterministic setting and leaves that setting untouched.
-With the selector installed, FLA-NPU always uses its eager FP32 frontend for
-frame decay and prompt state.
+The unified BF16 kernel supports both PyTorch determinism settings.
+`minimax_h3_vdn_dynamic_video` remains available for older builds that
+expose a selector. Its default is `false`. The pinned version uses the same
+kernel for either value.
+
+This example leaves VDN delegation disabled. To delegate both attention
+branches to MindIE-SD, add
+`"minimax_h3_vdn_mindiesd": "fla_npu"` to the top level of the same
+`--additional-config` JSON. This SP8 streaming setup requires `fla_npu` and
+rejects `torch`. The selection needs a MindIE-SD installation that exports
+`mindiesd.layers.flash_attn.VDNAttention`. The
+[VDN-H3 backend guide](attention_backends/vdnh3_attn.md#optional-mindie-sd-execution)
+describes the option.
 
 ```bash
 additional_config="$(python - "$FUSED_DIR" "$W8A8_DIR" <<'PY'
