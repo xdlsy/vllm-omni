@@ -19,6 +19,10 @@ window is summarized rather than computed exactly.
 | --- | --- | --- | --- | --- |
 | `MiniMaxAI/MiniMax-H3` (FL2VA partition) | [`OpenVDN/vdn-minimax-h3`](https://huggingface.co/OpenVDN/vdn-minimax-h3) (`stage-dmd-step-250`) | T2VA, FL2VA | 8 | Tensor parallelism; rank-local DLO |
 
+The FL2VA-trained adapter also supports experimental transfer to native
+Ref2VA with explicit `--task-type ref2va`. See
+[MiniMax-H3 Ref2VA on Ascend](../minimax_h3_ref2va_npu.md) for SP8 weight streaming.
+
 ## Quick start
 
 Serve the FL2VA partition with the OpenVDN release as the adapter:
@@ -83,6 +87,26 @@ MindIE-SD selects Flash Attention by default. Set `vdn_npu_provider` to
 `laser` or `eagle_bsa` to request the corresponding operator. MindIE-SD
 validates the request and reports unsupported combinations. Eagle pruning
 requires a positive `vdn_npu_sparsity`; validate quality on your workload.
+
+## MindIE-SD execution
+
+On Ascend, the VDN checkpoint uses MindIE-SD for both branches. Install a
+version exposing `VDNAttention` with the `backends` argument and the window
+interfaces above. The SDK selects FLA-NPU by default on Ascend. Install its
+matching VDN frontend and device operator. To request Torch for the
+linear branch on a resident model, set
+`--additional-config '{"minimax_h3_vdn_mindiesd":"torch"}'`.
+Missing dependencies and invalid combinations raise an error.
+
+The SDK configuration is shared across DiT blocks. Scheduled candidates
+must keep the selected VDN window and sparsity. The model owns the input
+projection, checkpoint names and process groups. Other platforms keep
+their native branch unless the SDK is explicitly selected.
+
+Use BF16 on Ascend. Keep the DiT resident with sequence parallelism disabled
+or use the prepared Ref2VA overlays with TP1 and strict Ulysses SP8.
+The latter configuration requires FLA-NPU. The FP8 and rank-local DLO
+examples in this guide apply to the native FL2VA path.
 
 ## Window layout
 

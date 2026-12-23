@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,7 +57,7 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 from .ascend_vdn_config import AscendVDNOffloadConfig
-from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
+from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -389,6 +389,37 @@ class VDNCheckpoint:
 # --------------------------------------------------------------------------
 # Modules
 # --------------------------------------------------------------------------
+
+
+VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
+
+
+def resolve_vdn_mindiesd(
+    od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any], *, dynamic_video: bool
+) -> Any | None:
+    """Use MindIE-SD for Ascend VDN, leaving other platforms native unless explicitly requested."""
+    additional = getattr(od_config, "additional_config", None) or {}
+    linear = additional.get(VDN_MINDIESD)
+    is_npu = current_omni_platform.is_npu()
+    if linear is None and (checkpoint is None or not is_npu):
+        return None
+    if checkpoint is None:
+        raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
+    try:
+        from .vdn_mindiesd import MindIEVDN
+    except ImportError as exc:
+        raise ImportError(
+            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with VDNAttention and resolve_vdn_backends: {exc}"
+        ) from exc
+    return MindIEVDN.from_config(
+        checkpoint.config,
+        arch(),
+        linear_backend=linear,
+        is_npu=is_npu,
+        streaming="minimax_h3_ascend_vdn_offload" in additional,
+        spec=_resolve_dit_attention_spec(od_config),
+        dynamic_video=dynamic_video,
+    )
 
 
 def _column(in_features: int, out_features: int, *, bias: bool, prefix: str) -> ColumnParallelLinear:
