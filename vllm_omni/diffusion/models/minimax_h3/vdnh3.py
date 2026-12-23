@@ -319,17 +319,18 @@ class VDNCheckpoint:
         parallel = od_config.parallel_config
         weight_streaming = AscendVDNOffloadConfig.from_additional_config(getattr(od_config, "additional_config", None))
         resolved_offload = resolve_offload(od_config)
-        dit_offloaded = resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT)
-        degrees = tuple(int(getattr(parallel, k, 1) or 1) for k in ("ulysses_degree", "ring_degree", "allgather_degree"))
+        dit_offloaded = (
+            resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT)
+        )
         if weight_streaming is not None:
-            if degrees != (8, 1, 1):
-                raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
             weight_streaming.check_execution(
                 od_config,
                 native_ref2va=partition == "ref2va" and current_omni_platform.is_npu(),
                 dit_offloaded=dit_offloaded,
             )
-        elif degrees != (1, 1, 1):
+        elif any(
+            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
+        ):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
 
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:

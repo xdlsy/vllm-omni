@@ -7,7 +7,6 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-
 VDN_OFFLOAD = "minimax_h3_ascend_vdn_offload"
 
 
@@ -33,7 +32,13 @@ class AscendVDNOffloadConfig(BaseModel):
 
     def check_execution(self, config: Any, *, native_ref2va: bool, dit_offloaded: bool) -> None:
         parallel = config.parallel_config
-        if not native_ref2va or getattr(parallel, "tensor_parallel_size", 1) != 1:
+        if (
+            not native_ref2va
+            or getattr(parallel, "ulysses_degree", 1) != 8
+            or getattr(parallel, "tensor_parallel_size", 1) != 1
+            or getattr(parallel, "ring_degree", 1) != 1
+            or getattr(parallel, "allgather_degree", 1) != 1
+        ):
             raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
         if (
             getattr(parallel, "ulysses_mode", "strict") != "strict"
