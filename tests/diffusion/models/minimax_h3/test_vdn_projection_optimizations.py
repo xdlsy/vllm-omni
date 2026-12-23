@@ -144,8 +144,8 @@ def test_fc1_host_cache_pretranspose_survives_slot_reuse(
     offload = _AscendVDNWeightOffloader(
         model, manifest, torch.device("cpu"), num_slots=3, weight_nz=True, qbmm_swiglu=True
     )
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     legacy_copies = []
     legacy_copy = layout.copy_eagle_swiglu_nz
 
@@ -275,9 +275,9 @@ def test_fc1_pretransposed_weight_materializes_only_for_nd(
     monkeypatch.setattr(torch.Tensor, "contiguous", observe_contiguous)
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=lambda _: (None, None)))
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_quant_batch_matmul_swiglu=eagle_dispatch))
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "int8_swiglu_supported", supports_swiglu)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     assert projection.try_qbmm_swiglu(layer, activation).shape == (2, 16)
     assert launches == (["eagle"] if use_nz else ["materialize_nd", "eagle"])
 
@@ -884,7 +884,7 @@ def test_resident_nz_capability_and_rebind_fallback(monkeypatch, mock_nz_runtime
         probe_nz_weights=probe,
     )
     monkeypatch.setattr(projection, "_resident_weight_can_use_nz", lambda _: True)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     monkeypatch.setattr(
         logger_module,
         "init_logger",
@@ -925,9 +925,9 @@ def test_qbmm_dispatch_rejects_ineligible_and_preserves_output_shape(monkeypatch
         sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=lambda _: ("converted-input", "token-scale"))
     )
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_quant_batch_matmul_swiglu=launch))
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "int8_swiglu_supported", lambda *_: False)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     assert try_qbmm_swiglu(layer, x) is None
     layout.int8_swiglu_supported = lambda *_: True
     layer.tp_size = 2
@@ -1001,9 +1001,9 @@ def test_qbmm_dispatch_preserves_scales_for_nz(
     fused_ops = _load_mindiesd_validation_module("mindiesd.fused_ops")
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", fused_ops)
     monkeypatch.setitem(sys.modules, "mindiesd.layers._custom_ops", SimpleNamespace(eagle_quant_batch_matmul_swiglu=launch))
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "int8_swiglu_supported", lambda *_, transpose_x2=False: not transpose_x2 or use_nz)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
 
     actual = projection.try_qbmm_swiglu(layer, x)
     assert torch.equal(actual, expected.reshape(2, 3, 2))
@@ -1037,9 +1037,9 @@ def test_streamed_eagle_nz_prepares_transposed_slots_and_keeps_nd(
     def layer(self, index):
         yield SimpleNamespace(mlp=SimpleNamespace(fc1=projections[index]))
 
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "allocate_nz_weight", lambda shape, dtype, device: torch.empty(shape, dtype=dtype))
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     monkeypatch.setitem(
         sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: "Ascend910B4"))
     )
@@ -1102,7 +1102,7 @@ def test_disabled_eagle_prefetch_needs_no_new_sd_api(monkeypatch: pytest.MonkeyP
     fc2 = {**fc1, "runtime_name": "blocks.0.mlp.fc2.weight"}
     offload.blocks = [{"parameters": [fc1, fc2]}]
     monkeypatch.setattr(offload, "_block_tensor", lambda *_: source)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", None)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", None)
     offload._prepare_prefetched_weights(offload.blocks[0], 0)
     assert offload._nz_projection(fc1) is None
 
@@ -1110,7 +1110,7 @@ def test_disabled_eagle_prefetch_needs_no_new_sd_api(monkeypatch: pytest.MonkeyP
         allocate_nz_weight=lambda shape, dtype, device: torch.empty(shape, dtype=dtype),
         nz_weight_bytes=lambda shape, dtype: shape[0] * shape[1] * dtype.itemsize,
     )
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", old_layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", old_layout)
     monkeypatch.setattr(offload, "_probe_weight_nz", lambda: False)
     offload._nz_probe_passed = None
     offload._allocate_nz_slots()
@@ -1138,9 +1138,9 @@ def test_eagle_keeps_nd_when_operator_or_reusable_slot_is_unavailable(
         {"parameters": [{"runtime_name": f"blocks.{i}.mlp.fc1.weight", "dtype": "I8", "shape": (8, n)}]}
         for i, n in enumerate((32, 64))
     ]
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "eagle_swiglu_available", lambda _: available)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     monkeypatch.setattr("logging.Logger.warning_once", lambda *_: None, raising=False)
     offload._allocate_nz_slots()
     assert offload._eagle_swiglu_nz is available
@@ -1162,7 +1162,7 @@ def test_resident_fused_fc1_stays_nd(monkeypatch, mock_nz_runtime) -> None:
         probe_nz_weights=lambda *_: None,
     )
     model.mlp.fc1.weight.device = model.mlp.fc2.weight.device = torch.device("meta")
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     monkeypatch.setattr(projection, "_resident_weight_can_use_nz", lambda _: True)
     monkeypatch.setattr(projection, "_rebind_resident_weight_nz", converted.append)
     projection.convert_resident_weights_nz(model)
@@ -1218,7 +1218,7 @@ def test_streamed_nz_uses_nd_for_incompatible_slot_shapes(monkeypatch) -> None:
         nz_weights_available=lambda _: False,
         probe_nz_weights=lambda *args: probes.append(args),
     )
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     monkeypatch.setattr(module.logger, "warning_once", lambda *args: warnings.append(args), raising=False)
     offload._allocate_nz_slots()
     assert not offload._nz_slots and not probes
