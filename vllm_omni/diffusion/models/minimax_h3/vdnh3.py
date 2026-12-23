@@ -56,6 +56,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
+from .ascend_vdn_config import AscendVDNOffloadConfig
 from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
 
 if TYPE_CHECKING:
@@ -76,6 +77,7 @@ _CONV_TAPS = 5
 _BRANCH_KEY = re.compile(r"^transformer_blocks\.(\d+)\.attn\.((?:linear_attention|softmax_gate|to_out_linear)\..+)$")
 _LORA_KEY = re.compile(r"^(.+)\.lora_([AB])\.[^.]+\.weight$")
 VDN_TASKS = frozenset({"t2va", "fl2va"})
+_PARTITION_TASKS = {"fl2va": VDN_TASKS, "ref2va": frozenset({"ref2va"})}
 # The served checkpoint's directory inside the OpenVDN release.
 VDN_CHECKPOINT = "stage-dmd-step-250"
 
@@ -158,10 +160,11 @@ def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
 
 
 class VDNCheckpoint:
-    """An exploded OpenVDN ``weights`` artifact applied over base H3 FL2VA."""
+    """An OpenVDN FL2VA-trained delta fused into one native H3 partition."""
 
     def __init__(self, root: Path, spec: Mapping[str, Any], metadata: Mapping[str, Any], *, head_dim: int) -> None:
         self.root = root
+        self.supported_tasks = _PARTITION_TASKS["fl2va"]
         self.metadata = dict(metadata.get("metadata") or {})
         if self.metadata.get("turbo_num_steps") is None:
             raise ValueError(f"{root}: VDN-H3 serving takes the 8-step DMD checkpoint ({VDN_CHECKPOINT})")
@@ -293,8 +296,10 @@ class VDNCheckpoint:
         self._loras.clear()
 
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
-        if partition != "fl2va":
-            raise ValueError("VDN-H3 is trained on the FL2VA partition; serve it with --task-type fl2va")
+        if partition not in _PARTITION_TASKS:
+            raise ValueError("VDN-H3 requires a single native FL2VA or Ref2VA partition")
+        if partition == "ref2va" and str(od_config.task_type).lower() != "ref2va":
+            raise ValueError("Experimental VDN transfer onto native Ref2VA requires explicit --task-type ref2va")
         backend = _resolve_dit_attention_backend(od_config)
         if backend != "VDNH3_ATTN":
             raise ValueError(
@@ -302,9 +307,41 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
+        ulysses = int(getattr(parallel, "ulysses_degree", 1) or 1)
+        pure_ulysses = all(int(getattr(parallel, name, 1) or 1) == 1 for name in ("ring_degree", "allgather_degree"))
+        additional = getattr(od_config, "additional_config", None) or {}
+        weight_streaming = AscendVDNOffloadConfig.from_additional_config(additional)
+        if weight_streaming is not None:
+            tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+            if not (
+                partition == "ref2va" and current_omni_platform.is_npu() and pure_ulysses and ulysses == 8 and tp == 1
+            ):
+                raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+            if (
+                getattr(parallel, "ulysses_mode", "strict") != "strict"
+                or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
+                or getattr(parallel, "ulysses_overlap_chunks", 0) != 0
+            ):
+                raise ValueError("Ascend VDN weight streaming requires strict Ulysses with unchunked HCCL all-to-all")
+            if (
+                not getattr(od_config, "enforce_eager", False)
+                or getattr(od_config, "step_execution", False)
+                or getattr(od_config, "streaming_output", False)
+            ):
+                raise ValueError("Ascend VDN weight streaming requires eager, non-streaming full-request execution")
+        elif not pure_ulysses or ulysses != 1:
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
+
         resolved_offload = resolve_offload(od_config)
+        if weight_streaming is not None and (
+            (resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT))
+            or additional.get("minimax_h3_file_backed_offload")
+            or getattr(parallel, "use_hsdp", False)
+            or getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled"
+            or getattr(od_config, "weight_transfer_config", None) is not None
+            or getattr(od_config, "weight_sharing", None) is not None
+        ):
+            raise ValueError("Ascend VDN weight streaming cannot be combined with another DiT weight owner")
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
@@ -321,10 +358,20 @@ class VDNCheckpoint:
             # them through load_weights() first. The host-weight planner rejects
             # a direct-mmap plan for load-time fusion (``lora_is_fused``).
             logger.info("VDN-H3: DLO will use the ordinary fused loader before streaming blocks")
+        if getattr(od_config, "kv_isolate", False) or getattr(od_config, "kv_offload_config", None) is not None:
+            raise ValueError("VDN-H3 needs all reference rows; reference-KV isolation and offload are unsupported")
+        if partition == "ref2va" or current_omni_platform.is_npu():
+            if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
+                raise ValueError("VDN-H3 on Ascend or native Ref2VA requires BF16 weights")
+            if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
+                raise ValueError("VDN-H3 on Ascend or native Ref2VA requires a resident DiT")
+            if getattr(od_config, "step_execution", False) and getattr(od_config, "max_num_seqs", 1) != 1:
+                raise ValueError("VDN-H3 on Ascend or native Ref2VA supports single-request step execution only")
+        self.supported_tasks = _PARTITION_TASKS[partition]
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
-        if task not in VDN_TASKS:
-            raise OmniClientError(f"VDN-H3 serves {sorted(VDN_TASKS)}, got task={task!r}")
+        if task not in self.supported_tasks:
+            raise OmniClientError(f"VDN-H3 serves {sorted(self.supported_tasks)}, got task={task!r}")
         if sampling.lora_request is not None:
             raise OmniClientError("VDN-H3 fuses its adapters at startup; per-request LoRA is unavailable")
         steps = self.num_inference_steps
