@@ -3,6 +3,7 @@
 
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -18,7 +19,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 @pytest.mark.parametrize("projection", ["qkv", "fc1"])
 def test_staged_projection_preserves_output_channels(projection, monkeypatch):
     import sys
-    from types import SimpleNamespace
 
     from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
@@ -78,26 +78,17 @@ def test_file_backed_hooks_unwind_on_failed_block():
         def forward(self, value, *, fail=False):
             return self.blocks[0](value, fail=fail)
 
-    class Offloader:
-        @contextmanager
-        def run(self):
-            active.append("run")
-            try:
-                yield
-            finally:
-                assert active.pop() == "run"
+    @contextmanager
+    def scope(name="run"):
+        active.append(name)
+        try:
+            yield
+        finally:
+            assert active.pop() == name
 
-        @contextmanager
-        def layer(self, index):
-            active.append(index)
-            try:
-                yield
-            finally:
-                assert active.pop() == index
-
-    active: list[str | int] = []
+    active = []
     model = Model()
-    attach_offload(model, Offloader())
+    attach_offload(model, SimpleNamespace(run=scope, layer=scope))
 
     with pytest.raises(RuntimeError, match="block failed"):
         model(1, fail=True)
@@ -168,22 +159,14 @@ def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
 
 
 @pytest.mark.parametrize("slots", [True, 1, 4, "2"])
-def test_weight_streaming_config_rejects_unsupported_slot_counts(tmp_path, slots):
+def test_invalid_slots(tmp_path, slots):
     with pytest.raises(ValueError, match="num_slots"):
-        AscendVDNOffloadConfig.model_validate(
-            {
-                "fused_weights_dir": str(tmp_path / "fused"),
-                "w8a8_weights_dir": str(tmp_path / "int8"),
-                "num_slots": slots,
-            }
-        )
+        AscendVDNOffloadConfig(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, num_slots=slots)
 
 
-def test_weight_streaming_config_rejects_unrecognized_options(tmp_path):
+def test_unknown_option(tmp_path):
     with pytest.raises(ValueError, match="extra_forbidden"):
-        AscendVDNOffloadConfig.model_validate(
-            {"fused_weights_dir": str(tmp_path / "fused"), "w8a8_weights_dir": str(tmp_path / "int8"), "unknown": False}
-        )
+        AscendVDNOffloadConfig.model_validate(dict(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, unknown=False))
 
 
 def test_weight_sources_validate_offsets_and_filter_unindexed_tensors(tmp_path):
@@ -196,6 +179,9 @@ def test_weight_sources_validate_offsets_and_filter_unindexed_tensors(tmp_path):
     path.write_bytes(prefix + b"abcd")
     sources, shards = read_weight_sources(tmp_path)
     assert list(sources) == ["weight"]
+    assert sources["weight"]["shard"] == path.name
+    absolute, files = read_weight_sources(tmp_path, absolute=True)
+    assert absolute["weight"]["shard"] == files[0]["shard"] == str(path.resolve())
     assert sources["weight"]["file_offset"] == len(prefix)
     assert shards[0]["file_bytes"] == len(prefix) + 4
     path.write_bytes(prefix + b"a")

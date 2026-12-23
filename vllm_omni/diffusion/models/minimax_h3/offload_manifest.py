@@ -48,8 +48,10 @@ def read_weight_shard(path: Path, names: set[str] | None = None) -> tuple[dict[s
     return sources, shard
 
 
-def read_weight_sources(root: Path) -> tuple[dict[str, dict], list[dict]]:
+def read_weight_sources(root: Path, *, absolute: bool = False) -> tuple[dict[str, dict], list[dict]]:
     """Read indexed safetensors headers without materializing checkpoint tensors."""
+    if absolute:
+        root = root.resolve()
     index_path = next(root.glob("*.safetensors.index.json"), None)
     if index_path is None:
         raise ValueError(f"Missing safetensors weight index: {root}")
@@ -60,9 +62,10 @@ def read_weight_sources(root: Path) -> tuple[dict[str, dict], list[dict]]:
     sources, shards = {}, []
     for filename, names in sorted(names_by_file.items()):
         entries, shard = read_weight_shard(root / filename, names)
-        shard["shard"] = filename
-        for entry in entries.values():
-            entry["shard"] = filename
+        if not absolute:
+            shard["shard"] = filename
+            for entry in entries.values():
+                entry["shard"] = filename
         sources.update(entries)
         shards.append(shard)
     return sources, shards

@@ -267,12 +267,15 @@ class VDNCheckpoint:
             yield name, self._fuse(name, weight)
         with safe_open(self._branch_file, framework="pt", device="cpu") as f:
             for name in f.keys():
-                match = _BRANCH_KEY.match(name)
-                if match is None:
-                    raise ValueError(f"{self._branch_file}: unexpected tensor {name}")
-                native = f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"
+                native = self.branch_name(name)
                 self._branch_names.add(native)
                 yield native, f.get_tensor(name)
+
+    def branch_name(self, name: str) -> str:
+        match = _BRANCH_KEY.fullmatch(name)
+        if match is None:
+            raise ValueError(f"{self._branch_file}: unexpected tensor {name}")
+        return f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"
 
     def validate(self, loaded: set[str], expected_branch: set[str]) -> None:
         """Every LoRA met its parameter and every branch tensor has a home."""
