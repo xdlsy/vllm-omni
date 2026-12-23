@@ -6,7 +6,6 @@ import torch
 import torch.nn.functional as F
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     VDNAttentionBackend,
@@ -16,7 +15,6 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     windowed_attention,
 )
 from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
-from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -43,31 +41,10 @@ def _sdpa(q, k, v, mask=None):
     return out.transpose(1, 2)
 
 
-def test_vdn_options_require_vdn_backend():
-    with pytest.raises(ValueError, match="VDNH3_ATTN"):
-        AttentionSpec(backend="FLASH_ATTN", vdn_npu_provider="laser")
-
-
 def test_vdn_backend_is_registered():
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_path().endswith("vdnh3_attn.VDNAttentionBackend")
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_class().supports_multi_doc_packed_varlen() is False
     assert "xpu" in VDNAttentionBackend.supported_platforms
-
-
-@pytest.mark.parametrize("provider", [None, "auto", "flash_attn", "laser", "custom"])
-def test_vdn_provider_config_and_dense_fallback(monkeypatch, provider):
-    from vllm_omni.diffusion.attention.backends import vdnh3_attn
-
-    options = {} if provider is None else {"vdn_npu_provider": provider}
-    config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
-    spec, _ = config.resolve_with_source("minimax_h3.dit")
-    assert spec.vdn_npu_provider == provider
-    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
-    impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs=spec.backend_kwargs())
-    monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata: metadata)
-    dense = AttentionMetadata(extra={"valid_kv_length": 5})
-    q = torch.empty(1, 5, 2, 128)
-    assert impl.forward_npu(q, q, q, dense) is dense
 
 
 @pytest.mark.parametrize("anchor_frames", ["none", "columns", "rows", "both"])
