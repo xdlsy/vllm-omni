@@ -309,7 +309,6 @@ def _init_sp_window_return_group(
         try:
             from mindiesd.parallel import create_aicpu_window_group, create_hccl_window_group
         except ImportError:
-            # SDKs predating the package-level exports.
             from mindiesd.parallel.vdn_collectives import create_aicpu_window_group, create_hccl_window_group
     except ImportError as error:
         raise RuntimeError("VDN window return groups require MindIE-SD with independent SP groups") from error
