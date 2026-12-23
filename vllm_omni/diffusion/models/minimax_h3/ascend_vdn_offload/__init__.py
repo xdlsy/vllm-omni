@@ -154,14 +154,14 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         if self._qbmm_swiglu and projection == "mlp.fc1":
             if not self._eagle_swiglu_nz:
                 return None
-            from mindiesd.layers.vdn_weight_layout import eagle_swiglu_nz_shape
+            from mindiesd.layers.weight_layout import eagle_swiglu_nz_shape
 
             eagle_shape = eagle_swiglu_nz_shape(shape)
             return (projection, eagle_shape) if eagle_shape is not None else None
         return projection, shape
 
     def _probe_weight_nz(self) -> bool:
-        from mindiesd.layers.vdn_weight_layout import nz_weights_available, probe_nz_weights
+        from mindiesd.layers.weight_layout import nz_weights_available, probe_nz_weights
 
         if not nz_weights_available(self.device):
             logger.warning_once("VDN weight NZ is unavailable on %s; retaining ND", self.device)
@@ -192,14 +192,14 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         return shapes
 
     def _allocate_nz_slots(self) -> None:
-        from mindiesd.layers.vdn_weight_layout import allocate_nz_weight, nz_weight_bytes
+        from mindiesd.layers.weight_layout import allocate_nz_weight, nz_weight_bytes
 
         if self._nz_probe_passed is None:
             self._nz_probe_passed = self._probe_weight_nz()
         if not self._nz_probe_passed:
             return
         if self._eagle_swiglu_nz:
-            from mindiesd.layers.vdn_weight_layout import eagle_swiglu_available
+            from mindiesd.layers.weight_layout import eagle_swiglu_available
 
             if not eagle_swiglu_available(self.device):
                 self._eagle_swiglu_nz = False
@@ -250,7 +250,7 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
                 if entry["runtime_name"] in self._pretransposed_fc1:
                     storage.copy_(source.t())
                 else:
-                    from mindiesd.layers.vdn_weight_layout import copy_eagle_swiglu_nz
+                    from mindiesd.layers.weight_layout import copy_eagle_swiglu_nz
 
                     copy_eagle_swiglu_nz(storage, source)
             else:
