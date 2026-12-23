@@ -16,8 +16,8 @@ The window in a packed ``[text | conditions | audio | video | pad]`` document:
   (``rows``), as key columns (``columns``) or both;
 * padding rows sit outside every window and come back as zeros.
 
-The window plan groups rows that share a key set. On Ascend, MindIE-SD
-resolves the provider and runs the window. Without window metadata the
+The window plan groups rows that share a key set. On Ascend, the full MindIE-SD
+layer handles configured windows. Native execution uses grouped attention. Without window metadata the
 backend delegates to the original dense implementation.
 """
 
@@ -232,14 +232,8 @@ class VDNAttentionImpl(FlashAttentionImpl):
     ) -> None:
         options = dict(backend_kwargs or {})
         provider = options.pop("vdn_npu_provider", None)
-        sparsity = options.pop("vdn_npu_sparsity", None)
-        self._vdn_window: tuple[str, float] | None = None
-        if provider is not None or sparsity is not None:
-            if not current_omni_platform.is_npu():
-                raise ValueError("VDN NPU window options require an Ascend NPU")
-            from vllm_omni.diffusion.attention.backends.vdnh3_npu import prepare_vdn_npu_provider
-
-            self._vdn_window = prepare_vdn_npu_provider(provider, head_size, 0.0 if sparsity is None else sparsity)
+        if provider is not None and not current_omni_platform.is_npu():
+            raise ValueError("VDN NPU window options require an Ascend NPU")
         super().__init__(
             num_heads=num_heads,
             head_size=head_size,
@@ -341,42 +335,14 @@ class VDNAttentionImpl(FlashAttentionImpl):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
-        if attn_metadata is None or window is None:
+        if window is None:
             return super().forward_npu(query, key, value, attn_metadata)
-        extra = attn_metadata.extra
-        if (
-            self.causal
-            or attn_metadata.attn_mask is not None
-            or attn_metadata.full_attn_spans is not None
-            or extra.get("kv_cache_dtype") not in (None, "auto", "float")
-            or extra.get("valid_kv_length", window.used) != window.used
-        ):
-            raise ValueError("VDNH3_ATTN on NPU requires the non-causal VDN window with unquantized packed Q/K/V")
+        from vllm_omni.diffusion.models.minimax_h3.npu.vdn_npu import bsnd_attention_npu
 
-        from vllm_omni.diffusion.attention.backends.vdnh3_npu import (
-            prepare_vdn_npu_provider,
-            vdn_window_attention_npu,
-        )
-
-        if self._vdn_window is None:
-            self._vdn_window = prepare_vdn_npu_provider(None, query.shape[-1], 0.0)
-        provider, sparsity = self._vdn_window
-
-        logger.info_once(
-            "VDNH3_ATTN NPU provider=%s sparsity=%g frames=%d tokens/frame=%d used=%d",
-            provider,
-            sparsity,
-            window.num_frames,
-            window.tokens_per_frame,
-            window.used,
-        )
-        return vdn_window_attention_npu(
+        return self._forward_window(
             query,
             key,
             value,
             window,
-            provider=provider,
-            softmax_scale=self.softmax_scale,
-            laser_input_scale=float(extra.get("laser_input_scale", 1.0)),
-            sparsity=sparsity,
+            functools.partial(bsnd_attention_npu, softmax_scale=self.softmax_scale),
         )
