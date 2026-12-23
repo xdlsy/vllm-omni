@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 
@@ -29,6 +30,7 @@ if TYPE_CHECKING:
     from ..vdnh3 import VDNCheckpoint
 
 _OFFLOAD_HOOK = "minimax_h3_vdn_offload"
+logger = init_logger(__name__)
 
 
 class _OffloadScopeHook(ModelHook):
@@ -59,6 +61,50 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         super().__init__(model, model.blocks, manifest, device, num_slots=num_slots)
         self.arch = model.arch
         self._read_executor: ThreadPoolExecutor | None = None
+        self._host_cache: list[torch.Tensor] = []
+
+    def _prepare_host_cache(self, budget: int) -> None:
+        required = sum(block["bytes"] for block in self.blocks)
+        if required > budget:
+            raise ValueError(f"VDN host cache needs {required} bytes per worker, budget is {budget}")
+
+        original_affinity = None
+        cpu_sets = os.getenv("VDN_PREFETCH_CPU_SETS")
+        if cpu_sets:
+            try:
+                lo, hi = map(int, cpu_sets.split(",")[self.device.index].split("-"))
+            except (IndexError, TypeError, ValueError) as error:
+                raise ValueError(f"Invalid VDN_PREFETCH_CPU_SETS entry for {self.device}") from error
+            original_affinity = os.sched_getaffinity(0)
+            local_cpus = original_affinity.intersection(range(lo, hi + 1))
+            if not local_cpus:
+                raise ValueError(f"No configured NUMA-local CPUs available for {self.device}")
+            os.sched_setaffinity(0, local_cpus)
+
+        started = time.perf_counter()
+        pinned = []
+        try:
+            for block in self.blocks:
+                storage = torch.empty(block["bytes"] // 2, dtype=torch.bfloat16, device="cpu", pin_memory=True)
+                with memoryview(storage.view(torch.uint8).numpy()) as target:
+                    super()._stage_block(block, target)
+                pinned.append(storage)
+        finally:
+            if original_affinity is not None:
+                os.sched_setaffinity(0, original_affinity)
+        self._host_cache = pinned
+        logger.info(
+            "VDN_HOST_CACHE device=%s blocks=%d bytes=%d seconds=%.3f",
+            self.device,
+            len(pinned),
+            required,
+            time.perf_counter() - started,
+        )
+
+    def _host_block(self, index: int, slot: int) -> torch.Tensor:
+        if self._host_cache:
+            return self._host_cache[index]
+        return super()._host_block(index, slot)
 
     @staticmethod
     def _pread_spans(spans: list[tuple[int, dict, int]], staging: memoryview) -> int:
@@ -111,13 +157,24 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         self.stats["bytes_read"] += other_bytes + adaln_bytes
         self.stats["read_seconds"] += time.perf_counter() - started
 
-    def deactivate(self) -> None:
+    def park_device(self) -> None:
+        """Release request-scoped device slots while retaining the immutable host cache."""
         try:
             super().deactivate()
         finally:
             if self._read_executor is not None:
                 self._read_executor.shutdown(wait=True, cancel_futures=True)
                 self._read_executor = None
+
+    def deactivate(self) -> None:
+        try:
+            self.park_device()
+        finally:
+            if self._host_cache:
+                self._host_cache.clear()
+                empty_host_cache = getattr(torch._C, "_host_emptyCache", None)
+                if callable(empty_host_cache):
+                    empty_host_cache()
 
     def _convert_weight_layout(self, entry: dict, storage: torch.Tensor) -> None:
         if entry["runtime_name"].endswith(".attn.qkv_proj.weight"):
@@ -139,6 +196,9 @@ class _AscendVDNWeightOffloader(FileBackedBlockOffloader):
         try:
             assert self.executor is not None
             self.executor.submit(torch.accelerator.set_device_index, self.device).result()
+            budget = int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0"))
+            if budget and not self._host_cache:
+                self._prepare_host_cache(budget)
         except BaseException:
             self.deactivate()
             raise
