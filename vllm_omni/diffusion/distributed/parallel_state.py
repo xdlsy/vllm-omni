@@ -30,6 +30,7 @@ If you only need to use the distributed environment without model parallelism,
 """
 
 import inspect
+import os
 import sys
 from math import prod
 
@@ -58,6 +59,7 @@ logger = init_logger(__name__)
 _WORLD: GroupCoordinator | None = None
 # get _TP&_EP from vllm.distributed.parallel_state
 _SP: SequenceParallelGroupCoordinator | None = None
+_SP_WINDOW_RETURN: torch.distributed.ProcessGroup | None = None
 _PP: PipelineGroupCoordinator | None = None
 _CFG: GroupCoordinator | None = None
 _DP: GroupCoordinator | None = None
@@ -270,6 +272,54 @@ def get_sequence_parallel_rank():
 
 def get_ulysses_parallel_world_size():
     return get_sp_group().ulysses_world_size
+
+
+def get_sp_window_return_group() -> torch.distributed.ProcessGroup | None:
+    """Get the optional window-return domain created alongside this rank's Ulysses group."""
+    return _SP_WINDOW_RETURN
+
+
+def _init_sp_window_return_group(
+    rank_groups: list[list[int]],
+    ulysses: int,
+    ring: int,
+    allgather: int,
+) -> None:
+    """Build one window-return group per pure Ulysses group in global order."""
+    global _SP_WINDOW_RETURN
+    aicpu = os.environ.get("VLLM_OMNI_VDN_AICPU_WINDOW_GROUP") == "1"
+    independent = os.environ.get("VLLM_OMNI_VDN_HCCL_WINDOW_GROUP") == "1"
+    if aicpu and independent:
+        raise ValueError("VDN AICPU and default-engine HCCL window groups are mutually exclusive")
+    if not (aicpu or independent):
+        return
+    world_size = torch.distributed.get_world_size()
+    if (
+        not current_omni_platform.is_npu()
+        or ulysses not in (2, 4, 8)
+        or ring != 1
+        or allgather != 1
+        or any(len(group) != ulysses for group in rank_groups)
+        or sorted(rank for group in rank_groups for rank in group) != list(range(world_size))
+    ):
+        logger.info("VDN window group requires NPU and WORLD-wide pure Ulysses SP2/4/8 bootstrap")
+        return
+    try:
+        try:
+            from mindiesd.parallel import create_aicpu_window_group, create_hccl_window_group
+        except ImportError:
+            from mindiesd.parallel.vdn_collectives import create_aicpu_window_group, create_hccl_window_group
+    except ImportError as error:
+        raise RuntimeError("VDN window return groups require MindIE-SD with independent SP groups") from error
+
+    qualified_runtime = os.environ.get("VLLM_OMNI_VDN_AICPU_WINDOW_RUNTIME")
+    for ranks in rank_groups:
+        if independent:
+            group = create_hccl_window_group(sorted(ranks))
+        else:
+            group = create_aicpu_window_group(sorted(ranks), enabled=True, qualified_runtime=qualified_runtime)
+        if group is not None:
+            _SP_WINDOW_RETURN = group
 
 
 def get_ulysses_parallel_rank():
@@ -1098,6 +1148,7 @@ def _initialize_model_parallel(
         ring_group=ring_pg,
         allgather_group=allgather_pg,
     )
+    _init_sp_window_return_group(sp_group_ranks, ulysses_degree, ring_degree, allgather_degree)
     if use_moe_parallel_mapping:
         # Diffusion normally uses its own SP group. Map it to vLLM PCP only for
         # expert-parallel runtimes that rely on vLLM FusedMoE group semantics.
@@ -1239,6 +1290,7 @@ def initialize_model_parallel(
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     global _DP, _CFG, _SP, _PP, _FS, _HSDP_REPLICATE, _TEXT_ENCODER_TP, _EXPERT_PARALLEL_GROUP_RANKS
+    global _SP_WINDOW_RETURN
 
     # The optional fused transport owns collective symmetric allocations.
     # Release them while all process groups are still alive, without importing
@@ -1275,6 +1327,9 @@ def destroy_model_parallel():
         vllm_parallel_state._PCP.destroy()
     vllm_parallel_state._PCP = None
 
+    if _SP_WINDOW_RETURN is not None:
+        torch.distributed.destroy_process_group(_SP_WINDOW_RETURN)
+        _SP_WINDOW_RETURN = None
     if _SP:
         _SP.destroy()
     _SP = None

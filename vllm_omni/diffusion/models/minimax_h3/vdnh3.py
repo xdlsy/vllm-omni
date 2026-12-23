@@ -316,11 +316,19 @@ class VDNCheckpoint:
         additional = getattr(od_config, "additional_config", None) or {}
         weight_streaming = AscendVDNOffloadConfig.from_additional_config(additional)
         if weight_streaming is not None:
+            supported_sp = (2, 4, 8) if additional.get(VDN_MINDIESD) == "fla_npu" else (8,)
             tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
             if not (
-                partition == "ref2va" and current_omni_platform.is_npu() and pure_ulysses and ulysses == 8 and tp == 1
+                partition == "ref2va"
+                and current_omni_platform.is_npu()
+                and pure_ulysses
+                and ulysses in supported_sp
+                and tp == 1
             ):
-                raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+                sizes = "/".join(map(str, supported_sp))
+                raise ValueError(
+                    f"Ascend VDN weight streaming requires native Ref2VA with pure Ulysses SP{sizes} and DiT TP1"
+                )
             if (
                 getattr(parallel, "ulysses_mode", "strict") != "strict"
                 or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
