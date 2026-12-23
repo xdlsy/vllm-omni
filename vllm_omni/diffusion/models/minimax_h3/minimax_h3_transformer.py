@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -50,7 +50,6 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
-from .ascend_vdn_config import VDN_OFFLOAD
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
@@ -59,6 +58,7 @@ from .minimax_h3_blocks import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3AdalnProj,
     MiniMaxH3Attention,
+    MiniMaxH3AttentionBase,
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTBlock,
     MiniMaxH3MLP,
@@ -66,6 +66,7 @@ from .minimax_h3_blocks import (
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
+from .vdn_offload import VDN_OFFLOAD
 from .vdnh3 import VDNConfig
 
 if TYPE_CHECKING:
@@ -77,7 +78,6 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
     from .startup_lora import MiniMaxH3StartupLoRA
-    from .vdn_mindiesd import MindIEVDN
 
 logger = init_logger(__name__)
 
@@ -930,7 +930,7 @@ class MiniMaxH3DiTModel(nn.Module):
         quant_config: QuantizationConfig | None = None,
         *,
         diffusers_weights: bool | None = None,
-        attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        attention_cls: Callable[..., MiniMaxH3AttentionBase] = MiniMaxH3Attention,
         attention_component: str = "transformer",
     ) -> None:
         super().__init__()
@@ -1243,20 +1243,13 @@ class MiniMaxH3DiTModel(nn.Module):
             if isinstance(module, MiniMaxH3AdalnProj) and module._offload_weights
         )
 
-    def enable_vdn(self, config: VDNConfig, sdk: MindIEVDN | None = None) -> None:
+    def enable_vdn(self, config: VDNConfig) -> None:
         """Convert every DiT block to VDN-H3 hybrid attention before loading.
 
-        The token refiner attends over text only and stays dense. With ``sdk``, each
-        block's attention is replaced by the MindIE-SD layer instead.
+        The token refiner attends over text only and stays dense.
         """
-        if sdk is None:
-            for block in self.blocks:
-                block.attn.enable_vdn(config)
-        else:
-            from .vdn_mindiesd import OmniVDNAttention
-
-            for block in self.blocks:
-                block.attn = OmniVDNAttention(block.attn, sdk)
+        for block in self.blocks:
+            block.attn.enable_vdn(config)
         self.vdn_config = config
         self._mark_missing_params_required()
 

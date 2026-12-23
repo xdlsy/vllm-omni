@@ -15,25 +15,28 @@ from typing import TYPE_CHECKING, Any, TypedDict
 import torch
 from mindiesd.layers.flash_attn import vdn_attention
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 
+from vllm_omni.diffusion.attention.layer import build_attention
 from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size, get_sp_group
 from vllm_omni.diffusion.layers.norm import RMSNorm
 
-from .minimax_h3_blocks import (
+from ..minimax_h3_blocks import (
     MINIMAX_H3_LASER_INPUT_SCALE,
-    MiniMaxH3Attention,
     MiniMaxH3AttentionBase,
+    MiniMaxH3DiTArchConfig,
+    _norm,
     _vdn_requires_vdnh3_candidate,
 )
-from .vdnh3 import VDNConfig, _column, _replicated
+from ..vdnh3 import VDNConfig, _column, _replicated
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
     from vllm_omni.diffusion.attention.layer import ScheduleCandidate
+    from vllm_omni.diffusion.attention.strategy import AttentionOperation
 
 
 class MindIEVDN(TypedDict):
@@ -98,33 +101,58 @@ def _layer_factory(prefix: str, quant_config: QuantizationConfig | None) -> Call
 
 
 class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
-    """A DiT block's attention whose complete VDN hybrid runs in MindIE-SD.
+    """Build the H3 projections and SD hybrid directly at the original checkpoint paths."""
 
-    It replaces ``blocks.i.attn`` and keeps that layer's ``qkv_proj``, ``q_norm``, ``k_norm``,
-    ``out_proj`` and ``Attention``, so parameter names and schedule guards are unchanged.
-    """
-
-    def __init__(self, old: MiniMaxH3Attention, runtime: MindIEVDN) -> None:
-        attention = old.attention
-        backend = attention.attn_backend.get_name()
-        if backend != "VDNH3_ATTN":
-            raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {old._prefix} resolved {backend}")
+    def __init__(
+        self,
+        arch: MiniMaxH3DiTArchConfig,
+        quant_config: QuantizationConfig | None,
+        *,
+        runtime: MindIEVDN,
+        prefix: str,
+        operation: AttentionOperation | None,
+        role: str,
+        role_category: str,
+    ) -> None:
+        dim, heads = arch.attention_head_dim, arch.num_attention_heads
+        factory = _layer_factory(prefix, quant_config)
         super().__init__(
             **runtime,
             laser_input_scale=MINIMAX_H3_LASER_INPUT_SCALE,
-            layer_factory=_layer_factory(old._prefix, old._gate_quant_config),
-            q_norm=old.q_norm,
-            k_norm=old.k_norm,
-            out_proj=old.out_proj,
+            layer_factory=factory,
+            q_norm=_norm(dim, eps=arch.qk_norm_eps),
+            k_norm=_norm(dim, eps=arch.qk_norm_eps),
+            out_proj=factory("row", heads * dim, arch.hidden_size, bias=False, name="out_proj"),
         )
-        self.qkv_proj = old.qkv_proj
-        self.attention = attention
-        self._prefix = old._prefix
-        if self.sp_size > 1:
-            attention.skip_sequence_parallel = True
-        attention.remove_schedule_candidate_check(old._sla_candidate_check)
-        attention.remove_schedule_candidate_check(old._vsa_candidate_needs_gate)
-        attention.add_schedule_candidate_check(self._check_vdn_candidate)
+        self._prefix = prefix
+        self.qkv_proj = QKVParallelLinear(
+            hidden_size=arch.hidden_size,
+            head_size=dim,
+            total_num_heads=heads,
+            total_num_kv_heads=heads,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix=f"{prefix}.qkv_proj",
+            return_bias=True,
+        )
+        self.attention = build_attention(
+            operation=operation,
+            num_heads=self.local_heads,
+            num_kv_heads=self.local_heads,
+            head_size=dim,
+            softmax_scale=dim**-0.5,
+            causal=False,
+            qkv_layout="BSND",
+            role=role,
+            role_category=role_category,
+            skip_sequence_parallel=self.sp_size > 1,
+            prefix=prefix,
+        )
+        backend = self.attention.attn_backend.get_name()
+        if backend != "VDNH3_ATTN":
+            raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {prefix} resolved {backend}")
+        self.attention.add_schedule_candidate_check(self._check_vdn_candidate)
 
     def rms_norm_eps(self, norm: torch.nn.Module) -> float | None:
         if norm.__class__ is RMSNorm:

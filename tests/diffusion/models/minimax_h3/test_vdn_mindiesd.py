@@ -5,9 +5,10 @@
 
 import importlib
 import sys
-import weakref
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,7 +23,7 @@ from vllm_omni.diffusion.models.minimax_h3 import vdnh3
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 HEADS, DIM, HIDDEN, ROWS = 8, 4, 32, 24
-ADAPTER = "vllm_omni.diffusion.models.minimax_h3.vdn_mindiesd"
+ADAPTER = "vllm_omni.diffusion.models.minimax_h3.attention.vdn_mindiesd"
 OFFLOAD = {
     "minimax_h3_ascend_vdn_offload": {"fused_weights_dir": Path.cwd() / "f", "w8a8_weights_dir": Path.cwd() / "w"}
 }
@@ -125,7 +126,7 @@ def sdk(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd.layers.flash_attn", flash_attn)
     monkeypatch.setitem(sys.modules, ADAPTER, sys.modules.get(ADAPTER))
     sys.modules.pop(ADAPTER, None)
-    parent = sys.modules[transformer.__package__]
+    parent = importlib.import_module(ADAPTER.rpartition(".")[0])
     monkeypatch.setattr(parent, "vdn_mindiesd", getattr(parent, "vdn_mindiesd", None), raising=False)
     if "vdn_mindiesd" not in vars(parent) or vars(parent)["vdn_mindiesd"] is None:
         del parent.vdn_mindiesd
@@ -161,36 +162,37 @@ def resolve(linear, checkpoint=True, *, spec=None, **additional):
     )
 
 
-def old_layer(spec=None):
-    """The ``MiniMaxH3Attention`` state the SDK layer reads, without building the in-tree hybrid."""
-    old = blocks.MiniMaxH3Attention.__new__(blocks.MiniMaxH3Attention)
-    nn.Module.__init__(old)
-    old._prefix = "blocks.0.attn"
-    old._gate_quant_config = None
-    old.qkv_proj = Linear(HIDDEN, 3 * HEADS * DIM, prefix="blocks.0.attn.qkv_proj")
-    old.q_norm = nn.RMSNorm(DIM, eps=1e-5)
-    old.k_norm = nn.RMSNorm(DIM, eps=1e-5)
-    old.out_proj = Linear(HEADS * DIM, HIDDEN, prefix="blocks.0.attn.out_proj")
-    old.attention = SimpleNamespace(
-        attn_backend=VDN,
-        checks=[blocks._candidate_excludes_packed_padding],
-        effective_attention=lambda: (None, VDN, spec),
-        skip_sequence_parallel=False,
-    )
-    old.attention.add_schedule_candidate_check = old.attention.checks.append
-    old.attention.remove_schedule_candidate_check = old.attention.checks.remove
-    old.attention.add_schedule_candidate_check(old._sla_candidate_check)
-    old.attention.checks.append(old._vsa_candidate_needs_gate)
-    return old
+def install(runtime, spec=None, *, backend=VDN):
+    sdk = importlib.import_module(ADAPTER)
+    arch = SimpleNamespace(**runtime["config"], norm_eps=1e-5, adaln_out_features=18 * HIDDEN)
+    arch.attention_head_dim = arch.head_dim
+    arch.num_attention_heads = arch.num_heads
+    checks = []
 
+    def attention(**kwargs):
+        return SimpleNamespace(
+            attn_backend=backend,
+            effective_attention=lambda: (None, backend, spec),
+            checks=checks,
+            add_schedule_candidate_check=checks.append,
+            skip_sequence_parallel=kwargs["skip_sequence_parallel"],
+        )
 
-def install(runtime, old=None):
-    old = old or old_layer()
-    model = SimpleNamespace(blocks=[SimpleNamespace(attn=old)])
-    model.named_parameters = lambda: model.blocks[0].attn.named_parameters()
-    model._mark_missing_params_required = transformer.MiniMaxH3DiTModel._mark_missing_params_required.__get__(model)
-    transformer.MiniMaxH3DiTModel.enable_vdn(model, None, sdk=runtime)
-    return model.blocks[0].attn
+    def qkv(**kwargs):
+        return Linear(kwargs.pop("hidden_size"), 3 * HEADS * DIM, **kwargs)
+
+    with (
+        patch.object(sdk, "build_attention", attention),
+        patch.object(sdk, "QKVParallelLinear", qkv),
+        patch.object(blocks, "MiniMaxH3MLP", return_value=nn.Identity()),
+        patch.object(blocks, "MiniMaxH3AdalnProj", return_value=nn.Identity()),
+        patch.object(blocks.MiniMaxH3Attention, "__init__", side_effect=AssertionError("native layer constructed")),
+    ):
+        block = blocks.MiniMaxH3DiTBlock(
+            arch, None, prefix="blocks.0", layer_index=0, attention_cls=partial(sdk.OmniVDNAttention, runtime=runtime)
+        )
+    transformer.MiniMaxH3DiTModel._mark_missing_params_required(block)
+    return block.attn
 
 
 def packed(window, **overrides):
@@ -260,26 +262,19 @@ def test_runtime_maps_the_checkpoint_and_window_options(sdk):
 
 
 def test_installation_requires_the_vdnh3_backend(sdk):
-    old = old_layer()
-    old.attention.attn_backend = FLASH
     with pytest.raises(ValueError, match="VDNH3_ATTN"):
-        install(resolve("torch"), old)
-    assert old._sla_candidate_check in old.attention.checks
+        install(resolve("torch"), backend=FLASH)
 
 
 def test_standard_qk_norm_exposes_its_actual_epsilon(sdk):
-    old = old_layer()
-    old.q_norm = blocks._norm(DIM, eps=1e-3)
-    layer = install(resolve("torch"), old)
-    assert layer.q_norm is old.q_norm and layer.rms_norm_eps(layer.q_norm) == 1e-3
+    runtime = resolve("torch")
+    runtime["config"]["qk_norm_eps"] = 1e-3
+    layer = install(runtime)
+    assert layer.rms_norm_eps(layer.q_norm) == 1e-3
 
 
 def test_install_keeps_names_factories_and_schedule_checks(sdk):
-    old = old_layer()
-    previous = weakref.ref(old)
-    layer = install(resolve("torch"), old)
-    del old
-    assert previous() is None
+    layer = install(resolve("torch"))
     legacy = vdnh3.VDNH3HybridAttention(
         HIDDEN, HEADS, DIM, vdnh3.VDNConfig(0, 1, "both", True, False, "alpha", ()), prefix="x"
     )
@@ -354,7 +349,7 @@ def test_forward_rejects_unsupported_requests(sdk, window, overrides):
 
 
 def test_forward_rejects_another_scheduled_window(sdk, window):
-    layer = install(resolve("torch"), old_layer(spec=SimpleNamespace(vdn_npu_provider="laser")))
+    layer = install(resolve("torch"), SimpleNamespace(vdn_npu_provider="laser"))
     with pytest.raises(ValueError, match="configured VDNH3_ATTN window"):
         layer(torch.zeros(ROWS, HIDDEN, dtype=torch.bfloat16), **packed(window))
     assert layer.calls == []
@@ -364,10 +359,11 @@ def test_forward_rejects_another_scheduled_window(sdk, window):
 def test_schedule_check_rejects_another_window_at_startup(sdk, provider):
     scheduled = SimpleNamespace(vdn_npu_provider=provider)
     configured = SimpleNamespace(vdn_npu_provider="laser")
-    layer = install(resolve("torch", spec=configured), old_layer(spec=configured))
-    check = layer.attention.checks[-1]
-    assert check(SimpleNamespace(backend_cls=VDN, spec=configured)) is None
-    assert "configured VDNH3_ATTN window" in check(SimpleNamespace(backend_cls=VDN, spec=scheduled))
+    layer = install(resolve("torch", spec=configured), configured)
+    checks = layer.attention.checks
+    assert all(check(SimpleNamespace(backend_cls=VDN, spec=configured)) is None for check in checks)
+    candidate = SimpleNamespace(backend_cls=VDN, spec=scheduled)
+    assert any("configured VDNH3_ATTN window" in (check(candidate) or "") for check in checks)
 
 
 def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch):

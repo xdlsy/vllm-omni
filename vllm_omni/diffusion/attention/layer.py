@@ -2004,10 +2004,6 @@ class Attention(nn.Module):
         """
         self._schedule_candidate_checks.append(check)
 
-    def remove_schedule_candidate_check(self, check: Callable[[ScheduleCandidate], str | None]) -> None:
-        """Detach an outgoing model layer's check before reusing its attention backend."""
-        self._schedule_candidate_checks.remove(check)
-
     def effective_attention(
         self,
     ) -> tuple[AttentionImpl | nn.Module, type[AttentionBackend] | None, "AttentionSpec | None"]:

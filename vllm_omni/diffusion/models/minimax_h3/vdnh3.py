@@ -56,8 +56,8 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-from .ascend_vdn_config import VDN_OFFLOAD, AscendVDNOffloadConfig
 from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
+from .vdn_offload import VDN_OFFLOAD, AscendVDNOffloadConfig
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -220,6 +220,10 @@ class VDNCheckpoint:
 
     @classmethod
     def from_od_config(cls, od_config: OmniDiffusionConfig, transformer: MiniMaxH3DiTModel) -> VDNCheckpoint | None:
+        return cls.resolve(od_config, head_dim=transformer.arch.attention_head_dim)
+
+    @classmethod
+    def resolve(cls, od_config: OmniDiffusionConfig, *, head_dim: int) -> VDNCheckpoint | None:
         """Claim ``--lora-path`` when it names a VDN checkpoint.
 
         Only a ``VDNH3_ATTN`` deployment resolves a Hub repository id, so another
@@ -232,7 +236,7 @@ class VDNCheckpoint:
         strategy_active = getattr(attention_config, "strategy", None) is not None
         vdn_backend = not strategy_active and _resolve_dit_attention_backend(od_config) == "VDNH3_ATTN"
         root = _checkpoint_dir(path, from_hub=vdn_backend) if path else None
-        checkpoint = cls.from_path(root, head_dim=transformer.arch.attention_head_dim) if root is not None else None
+        checkpoint = cls.from_path(root, head_dim=head_dim) if root is not None else None
         if checkpoint is not None and strategy_active:
             raise ValueError("VDN-H3 checkpoints do not support attention strategies")
         if checkpoint is None and vdn_backend:
@@ -398,7 +402,7 @@ def resolve_vdn_mindiesd(
     if checkpoint is None:
         raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
     try:
-        from .vdn_mindiesd import sdk_config
+        from .attention.vdn_mindiesd import sdk_config
     except ImportError as exc:
         raise ImportError(
             f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with vdn_attention: {exc}"

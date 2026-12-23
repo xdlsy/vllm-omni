@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -865,7 +865,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         layer_index: int,
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
         operation: AttentionOperation | None = None,
-        attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        attention_cls: Callable[..., MiniMaxH3AttentionBase] = MiniMaxH3Attention,
     ) -> None:
         super().__init__()
         self.layer_index = int(layer_index)
@@ -890,7 +890,8 @@ class MiniMaxH3DiTBlock(nn.Module):
         # there for the baseline too, so the refiner registers neither check.
         if not isinstance(self.attn.attention, StrategyAttention):
             self.attn.attention.add_schedule_candidate_check(_candidate_excludes_packed_padding)
-            self.attn.attention.add_schedule_candidate_check(self.attn._vsa_candidate_needs_gate)
+            if isinstance(self.attn, MiniMaxH3Attention):
+                self.attn.attention.add_schedule_candidate_check(self.attn._vsa_candidate_needs_gate)
         self.mlp = MiniMaxH3MLP(
             arch,
             quant_config,
