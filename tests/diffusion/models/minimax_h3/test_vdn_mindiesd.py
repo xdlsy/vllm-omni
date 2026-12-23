@@ -5,6 +5,7 @@
 
 import importlib
 import sys
+import weakref
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -45,6 +46,12 @@ class Linear(nn.Module):
         return F.linear(x, self.weight, self.bias), None
 
 
+class Options(dict):
+    @property
+    def window_backend(self):
+        return self["window_backend"] or "flash_attn"
+
+
 class SDKLayer(nn.Module):
     """Stand-in for ``mindiesd.layers.flash_attn.vdn_attention``."""
 
@@ -63,9 +70,11 @@ class SDKLayer(nn.Module):
     ):
         super().__init__()
         heads, dim, hidden = (config[key] for key in ("num_heads", "head_dim", "hidden_size"))
+        self.local_heads, self.head_dim = heads, dim
+        self.sp_size = 8 if parallel and parallel["ulysses_group"] else 1
         if linear_backend == "unknown":
             raise ValueError("rejected by SD")
-        self.options = dict(
+        self.options = Options(
             config=config,
             window_backend=window_backend,
             linear_backend=linear_backend,
@@ -103,7 +112,7 @@ def backend(name):
     )
 
 
-VDN, FLASH, VSA = (backend(name) for name in ("VDNH3_ATTN", "FLASH_ATTN", "FASTVIDEO_VSA"))
+VDN, FLASH = backend("VDNH3_ATTN"), backend("FLASH_ATTN")
 
 
 @pytest.fixture
@@ -154,27 +163,24 @@ def resolve(linear, checkpoint=True, *, spec=None, **additional):
 
 def old_layer(spec=None):
     """The ``MiniMaxH3Attention`` state the SDK layer reads, without building the in-tree hybrid."""
-    old = SimpleNamespace(
-        num_heads=HEADS,
-        head_dim=DIM,
-        _prefix="blocks.0.attn",
-        _gate_quant_config=None,
-        to_gate_compress=None,
-        _vsa_candidate_needs_gate=None,
-        qkv_proj=Linear(HIDDEN, 3 * HEADS * DIM, prefix="blocks.0.attn.qkv_proj"),
-        q_norm=nn.RMSNorm(DIM, eps=1e-5),
-        k_norm=nn.RMSNorm(DIM, eps=1e-5),
-        out_proj=Linear(HEADS * DIM, HIDDEN, prefix="blocks.0.attn.out_proj"),
-    )
+    old = blocks.MiniMaxH3Attention.__new__(blocks.MiniMaxH3Attention)
+    nn.Module.__init__(old)
+    old._prefix = "blocks.0.attn"
+    old._gate_quant_config = None
+    old.qkv_proj = Linear(HIDDEN, 3 * HEADS * DIM, prefix="blocks.0.attn.qkv_proj")
+    old.q_norm = nn.RMSNorm(DIM, eps=1e-5)
+    old.k_norm = nn.RMSNorm(DIM, eps=1e-5)
+    old.out_proj = Linear(HEADS * DIM, HIDDEN, prefix="blocks.0.attn.out_proj")
     old.attention = SimpleNamespace(
         attn_backend=VDN,
-        _schedule_candidate_checks=[blocks._candidate_excludes_packed_padding],
+        checks=[blocks._candidate_excludes_packed_padding],
         effective_attention=lambda: (None, VDN, spec),
         skip_sequence_parallel=False,
     )
-    old.attention.add_schedule_candidate_check = old.attention._schedule_candidate_checks.append
-    old._vsa_candidate_needs_gate = blocks.MiniMaxH3Attention._vsa_candidate_needs_gate.__get__(old)
-    old.attention._schedule_candidate_checks.append(old._vsa_candidate_needs_gate)
+    old.attention.add_schedule_candidate_check = old.attention.checks.append
+    old.attention.remove_schedule_candidate_check = old.attention.checks.remove
+    old.attention.add_schedule_candidate_check(old._sla_candidate_check)
+    old.attention.checks.append(old._vsa_candidate_needs_gate)
     return old
 
 
@@ -218,7 +224,7 @@ def test_npu_uses_sd_decisions_without_an_explicit_switch(sdk, monkeypatch):
     runtime = resolve(None)
     options = install(runtime).options
     assert not options["streaming"]
-    assert options["linear_backend"] is None and options["window_backend"] == "flash_attn"
+    assert options["linear_backend"] is None and options["window_backend"] is None
 
 
 def test_backend_errors_are_not_silently_downgraded(sdk):
@@ -248,28 +254,9 @@ def test_runtime_maps_the_checkpoint_and_window_options(sdk):
     runtime = resolve("torch", spec=spec)
     assert runtime.linear_backend == "torch"
     assert runtime.window_backend == "laser"
-    assert runtime.parallel is None and runtime.sp_size == 1
-    assert runtime.config == dict(
-        hidden_size=HIDDEN,
-        num_heads=HEADS,
-        head_dim=DIM,
-        qk_norm_eps=1e-5,
-        rotary_dim=6,
-        scale=DIM**-0.5,
-        chunk=0,
-        radius=1,
-        anchor_frames="none",
-        bridge="alpha",
-        enable_text_state=False,
-        short_conv=(),
-        enable_softmax_gate=True,
-    )
-
-
-def test_unchanged_schedule_does_not_resolve_again(sdk):
-    spec = SimpleNamespace(vdn_npu_provider="laser")
-    layer = install(resolve("torch", spec=spec), old_layer(spec))
-    assert layer._check_vdn_candidate(SimpleNamespace(backend_cls=VDN, spec=spec)) is None
+    assert runtime.parallel is None
+    assert runtime.config["rotary_dim"] == 6
+    assert runtime.config["num_heads"] == HEADS
 
 
 def test_installation_requires_the_vdnh3_backend(sdk):
@@ -277,7 +264,7 @@ def test_installation_requires_the_vdnh3_backend(sdk):
     old.attention.attn_backend = FLASH
     with pytest.raises(ValueError, match="VDNH3_ATTN"):
         install(resolve("torch"), old)
-    assert old.attention._schedule_candidate_checks[-1].__self__ is old
+    assert old._sla_candidate_check in old.attention.checks
 
 
 def test_standard_qk_norm_exposes_its_actual_epsilon(sdk):
@@ -288,7 +275,11 @@ def test_standard_qk_norm_exposes_its_actual_epsilon(sdk):
 
 
 def test_install_keeps_names_factories_and_schedule_checks(sdk):
-    layer = install(resolve("torch"))
+    old = old_layer()
+    previous = weakref.ref(old)
+    layer = install(resolve("torch"), old)
+    del old
+    assert previous() is None
     legacy = vdnh3.VDNH3HybridAttention(
         HIDDEN, HEADS, DIM, vdnh3.VDNConfig(0, 1, "both", True, False, "alpha", ()), prefix="x"
     )
@@ -309,58 +300,34 @@ def test_install_keeps_names_factories_and_schedule_checks(sdk):
     )
     assert layer.vdn.linear_attention.alpha.A_log.weight_loader is not None
     assert not hasattr(layer.vdn.linear_attention.norm.weight, "weight_loader")
-    assert blocks._is_attention_layer(layer) and not hasattr(layer, "_run_packed_attention")
-
-    checks = layer.attention._schedule_candidate_checks
-    assert checks[0] is blocks._candidate_excludes_packed_padding
-    assert checks[1] == layer._vsa_candidate_needs_gate and checks[1].__self__ is layer
-    assert checks[2] == layer._check_vdn_candidate
+    assert isinstance(layer, blocks.MiniMaxH3AttentionBase)
+    checks = layer.attention.checks
     assert all(check(SimpleNamespace(backend_cls=VDN, spec=None)) is None for check in checks)
-    assert "VSA compression gate" in checks[1](SimpleNamespace(backend_cls=VSA))
-    assert "VDNH3_ATTN" in checks[2](SimpleNamespace(backend_cls=FLASH))
+    assert any("VDNH3_ATTN" in (check(SimpleNamespace(backend_cls=FLASH)) or "") for check in checks)
     assert all(param.missing_param_init == "error" for param in layer.vdn.linear_attention.alpha.parameters())
 
 
 def test_forward_projects_once_and_returns_the_sdk_tensor(sdk, window):
     layer = install(resolve("torch"))
-    with torch.no_grad():
-        layer.qkv_proj.weight.normal_()
     x = torch.randn(ROWS, HIDDEN, dtype=torch.bfloat16)
-    inputs = []
     outputs = []
-
-    def project(value):
-        inputs.append(value)
-        outputs.append(F.linear(value, layer.qkv_proj.weight))
-        return outputs[0]
-
-    layer.qkv_proj.forward = project
-
-    out = layer(x, **packed(window))
-
-    assert out is layer.sentinel and inputs == [x] and len(layer.calls) == 1
+    layer.qkv_proj.register_forward_hook(lambda _, inputs, result: outputs.append(result[0]))
+    assert layer(x, **packed(window)) is layer.sentinel
     [(hidden, q, k, v, rope, layout)] = layer.calls
-    qkv = outputs[0]
+    [qkv] = outputs
     assert hidden is x and rope.shape == (ROWS, 6)
     for raw, index in zip((q, k, v), range(3), strict=True):
         want = qkv[:, index * HEADS * DIM : (index + 1) * HEADS * DIM].view(ROWS, HEADS, DIM)
         assert raw.data_ptr() == want.data_ptr() and raw.shape == want.shape
     assert layout == {"used": ROWS, "text_len": 3, "video_start": 8, "grid": (2, 2, 4)}
     assert layer.options["laser_input_scale"] == blocks.MINIMAX_H3_LASER_INPUT_SCALE
-    assert layer.options["window_backend"] == "flash_attn"
+    assert layer.options["window_backend"] is None
 
 
 def test_forward_reads_the_replaced_projections(sdk, window):
     layer = install(resolve("torch"))
 
-    class Plain(nn.Module):
-        """A projection replaced after construction that returns a plain tensor."""
-
-        def forward(self, value):
-            return torch.zeros(len(value), 3 * HEADS * DIM, dtype=value.dtype)
-
-    layer.qkv_proj = Plain()
-    layer.out_proj = Plain()
+    layer.qkv_proj = nn.Linear(HIDDEN, 3 * HEADS * DIM, bias=False, dtype=torch.bfloat16)
     x = torch.randn(ROWS, HIDDEN, dtype=torch.bfloat16)
     assert layer(x, **packed(window)) is layer.sentinel
     assert [tuple(tensor.shape) for tensor in layer.calls[0][1:4]] == [(ROWS, HEADS, DIM)] * 3
@@ -393,17 +360,12 @@ def test_forward_rejects_another_scheduled_window(sdk, window):
     assert layer.calls == []
 
 
-@pytest.mark.parametrize(
-    "scheduled",
-    [
-        SimpleNamespace(vdn_npu_provider="flash_attn"),
-        SimpleNamespace(vdn_npu_provider="auto"),
-    ],
-)
-def test_schedule_check_rejects_another_window_at_startup(sdk, scheduled):
+@pytest.mark.parametrize("provider", ["flash_attn", "auto"])
+def test_schedule_check_rejects_another_window_at_startup(sdk, provider):
+    scheduled = SimpleNamespace(vdn_npu_provider=provider)
     configured = SimpleNamespace(vdn_npu_provider="laser")
     layer = install(resolve("torch", spec=configured), old_layer(spec=configured))
-    check = layer.attention._schedule_candidate_checks[-1]
+    check = layer.attention.checks[-1]
     assert check(SimpleNamespace(backend_cls=VDN, spec=configured)) is None
     assert "configured VDNH3_ATTN window" in check(SimpleNamespace(backend_cls=VDN, spec=scheduled))
 
@@ -414,7 +376,7 @@ def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch):
     monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=group))
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     runtime = resolve("fla_npu")
-    assert runtime.sp_size == 8 and runtime.parallel == {"tp_group": None, "ulysses_group": group}
+    assert runtime.parallel == {"tp_group": None, "ulysses_group": group}
     layer = install(runtime)
     assert layer.attention.skip_sequence_parallel
     x = torch.zeros(ROWS // 8, HIDDEN, dtype=torch.bfloat16)

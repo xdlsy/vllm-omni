@@ -60,10 +60,10 @@ def build_weight_manifest(
     """Validate checkpoint coverage before replacing any DiT weights."""
     base, base_shards = _indexed_sources(base_transformer)
     fused, fused_shards = _indexed_sources(fused_weights_dir)
-    branch, branch_shard = _branch_sources(checkpoint._branch_file)
+    branch_file, targets = checkpoint.overlay_sources
+    branch, branch_shard = _branch_sources(branch_file)
     quantized, quantized_shards = _indexed_sources(w8a8_weights_dir)
 
-    targets = set(checkpoint._loras)
     if targets != fused.keys():
         missing = sorted(targets - fused.keys())
         unexpected = sorted(fused.keys() - targets)

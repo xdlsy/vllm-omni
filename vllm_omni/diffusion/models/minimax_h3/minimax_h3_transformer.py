@@ -50,6 +50,7 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
+from .ascend_vdn_config import VDN_OFFLOAD
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
@@ -973,7 +974,7 @@ class MiniMaxH3DiTModel(nn.Module):
         offload = resolve_offload(od_config)
         additional_config = getattr(od_config, "additional_config", None) or {}
         file_backed = additional_config.get("minimax_h3_file_backed_offload")
-        vdn_offload = "minimax_h3_ascend_vdn_offload" in additional_config
+        vdn_offload = VDN_OFFLOAD in additional_config
         conflicting_offload = (
             file_backed is True
             or vdn_offload

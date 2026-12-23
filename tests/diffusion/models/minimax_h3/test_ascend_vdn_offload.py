@@ -15,35 +15,53 @@ from vllm_omni.diffusion.models.minimax_h3.offload_manifest import make_tensor_e
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
-def test_file_backed_block_preserves_weight_and_scale_storage():
-    model = nn.Module()
-    model.blocks = nn.ModuleList([nn.Module()])
-    block = model.blocks[0]
-    block.register_buffer("weight", torch.empty((3, 2), dtype=torch.int8, device="meta"))
-    block.register_buffer("scale", torch.empty((2,), dtype=torch.float32, device="meta"))
-    weight = make_tensor_entry("blocks.0.weight", block.weight, [dict(shape=[3, 2], dtype="I8", bytes=6)], buffer=True)
-    scale = make_tensor_entry("blocks.0.scale", block.scale, [dict(shape=[2], dtype="F32", bytes=8)], buffer=True)
-    weight["buffer_offset"] = 0
-    scale["buffer_offset"] = 8
-    offloader = FileBackedBlockOffloader(
-        model,
-        model.blocks,
-        dict(blocks=[dict(bytes=16, parameters=[weight, scale])], model_path=".", resident_tensors=[]),
-        torch.device("cpu"),
-    )
-    staged_weight = torch.tensor([[1, -2], [3, -4], [5, -6]], dtype=torch.int8)
-    staged_scale = torch.tensor([0.25, 0.75], dtype=torch.float32)
-    storage = torch.zeros(8, dtype=torch.bfloat16).view(torch.uint8)
-    storage[:6] = staged_weight.view(torch.uint8).flatten()
-    storage[8:] = staged_scale.view(torch.uint8)
-    offloader.gpu_slots = [storage.view(torch.bfloat16)]
+@pytest.mark.parametrize("projection", ["qkv", "fc1"])
+def test_staged_projection_preserves_output_channels(projection, monkeypatch):
+    import sys
+    from types import SimpleNamespace
 
-    torch.testing.assert_close(offloader._block_tensor(weight, 0), staged_weight, rtol=0, atol=0)
-    torch.testing.assert_close(offloader._block_tensor(scale, 0), staged_scale, rtol=0, atol=0)
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.quantized_projection import AscendW8A8Projection
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+
+    raw = torch.arange(18, dtype=torch.int8).view(6, 3)
+    prepared = raw
+    order = list(range(6))
+    if projection == "qkv":
+        prepared = _reorder_grouped_qkv_to_qkv(raw, num_query_groups=2, heads_per_group=1, head_dim=1)
+        order = [0, 3, 1, 4, 2, 5]
+    scales = torch.arange(1, 7, dtype=torch.float32)
+    layer = AscendW8A8Projection(SimpleNamespace(weight=raw.to("meta"), tp_size=1, bias=None))
+    slot = torch.zeros(48, dtype=torch.uint8)
+    entries = []
+    for name, value, offset, dtype in (
+        ("w8_weight", prepared.T.contiguous(), 0, "I8"),
+        ("w8_scale", scales[order], 24, "F32"),
+    ):
+        data = value.view(torch.uint8).flatten()
+        slot[offset : offset + data.numel()] = data
+        source = dict(shape=list(value.shape), dtype=dtype, bytes=data.numel())
+        entry = make_tensor_entry(name, getattr(layer, name), [source], buffer=True)
+        entries.append(dict(entry, buffer_offset=offset))
+    manifest = dict(blocks=[dict(bytes=48, parameters=entries)], model_path=".", resident_tensors=[])
+    loader = FileBackedBlockOffloader(layer, [layer], manifest, torch.device("cpu"))
+    for entry in entries:
+        loader._bind_tensor(entry, loader._block_tensor(entry, slot))
+
+    def matmul(x, weight, scale, *, pertoken_scale, output_dtype):
+        return ((x.float() @ weight.float()) * scale * pertoken_scale[:, None]).to(output_dtype)
+
+    ops = SimpleNamespace(
+        npu_dynamic_quant=lambda x: (x.to(torch.int8), torch.ones(len(x))),
+        npu_format_cast=lambda w, fmt: w,
+        npu_quant_matmul=matmul,
+    )
+    monkeypatch.setitem(sys.modules, "torch_npu", ops)
+    x = torch.tensor([[1.0, 2.0, -1.0], [2.0, 0.0, 1.0]])
+    torch.testing.assert_close(layer(x)[0], (x @ raw.float().T * scales)[:, order])
 
 
 def test_file_backed_hooks_unwind_on_failed_block():
-    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import attach_offload
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.offloader import attach_offload
 
     class Block(nn.Module):
         def forward(self, value, *, fail):
@@ -93,13 +111,11 @@ def test_file_backed_hooks_unwind_on_failed_block():
 def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
     import os
     from threading import get_ident
-    from types import SimpleNamespace
 
-    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _AscendVDNWeightOffloader
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.offloader import _AscendVDNWeightOffloader
 
     original = getattr(os, "preadv", None)
     model = nn.Module()
-    model.arch = SimpleNamespace()
     model.blocks = nn.ModuleList([nn.Module()])
     block = model.blocks[0]
     block.adaln_proj = nn.Module()

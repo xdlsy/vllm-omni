@@ -9,7 +9,7 @@ both branches at startup and returns one [L, hidden] tensor on each forward.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -21,7 +21,12 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size, get_sp_group
 from vllm_omni.diffusion.layers.norm import RMSNorm
 
-from .minimax_h3_blocks import MINIMAX_H3_LASER_INPUT_SCALE, MiniMaxH3Attention, _vdn_requires_vdnh3_candidate
+from .minimax_h3_blocks import (
+    MINIMAX_H3_LASER_INPUT_SCALE,
+    MiniMaxH3Attention,
+    MiniMaxH3AttentionBase,
+    _vdn_requires_vdnh3_candidate,
+)
 from .vdnh3 import VDNConfig, _column, _replicated
 
 if TYPE_CHECKING:
@@ -29,11 +34,6 @@ if TYPE_CHECKING:
 
     from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
     from vllm_omni.diffusion.attention.layer import ScheduleCandidate
-
-
-def _window_request(spec: Any) -> str:
-    provider = getattr(spec, "vdn_npu_provider", None)
-    return "flash_attn" if provider in (None, "auto") else provider
 
 
 def sdk_config(config: VDNConfig, arch: Any) -> dict[str, Any]:
@@ -45,13 +45,7 @@ def sdk_config(config: VDNConfig, arch: Any) -> dict[str, Any]:
         qk_norm_eps=arch.qk_norm_eps,
         rotary_dim=6 * arch.rope_inv_freq_len,
         scale=arch.attention_head_dim**-0.5,
-        chunk=config.chunk,
-        radius=config.radius,
-        anchor_frames=config.anchor_frames,
-        bridge=config.bridge,
-        enable_text_state=config.enable_text_state,
-        short_conv=config.short_conv,
-        enable_softmax_gate=config.enable_softmax_gate,
+        **asdict(config),
     )
 
 
@@ -96,11 +90,10 @@ class MindIEVDN:
     """Startup options every DiT layer shares when it delegates VDN to MindIE-SD."""
 
     config: dict[str, Any]
-    window_backend: str
+    window_backend: str | None
     linear_backend: str | None
     streaming: bool
     parallel: dict[str, Any] | None
-    sp_size: int
 
     @classmethod
     def from_config(
@@ -115,24 +108,19 @@ class MindIEVDN:
         sp_size = get_sequence_parallel_world_size()
         return cls(
             config=sdk_config(config, arch),
-            window_backend=_window_request(spec),
+            window_backend=getattr(spec, "vdn_npu_provider", None),
             linear_backend=linear_backend,
             streaming=streaming,
             parallel=_sdk_parallel(sp_size),
-            sp_size=sp_size,
         )
 
 
-class OmniVDNAttention(vdn_attention):
+class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
     """A DiT block's attention whose complete VDN hybrid runs in MindIE-SD.
 
     It replaces ``blocks.i.attn`` and keeps that layer's ``qkv_proj``, ``q_norm``, ``k_norm``,
     ``out_proj`` and ``Attention``, so parameter names and schedule guards are unchanged.
     """
-
-    h3_attention = True
-    _vsa_candidate_needs_gate = MiniMaxH3Attention._vsa_candidate_needs_gate
-    to_gate_compress = None
 
     def __init__(self, old: MiniMaxH3Attention, runtime: MindIEVDN) -> None:
         attention = old.attention
@@ -154,14 +142,10 @@ class OmniVDNAttention(vdn_attention):
         self.qkv_proj = old.qkv_proj
         self.attention = attention
         self._prefix = old._prefix
-        self.local_heads = old.num_heads
-        self.head_dim = old.head_dim
-        self._vdn_window = runtime.window_backend
-        self.sp_size = runtime.sp_size
         if self.sp_size > 1:
             attention.skip_sequence_parallel = True
-        checks = attention._schedule_candidate_checks
-        checks[checks.index(old._vsa_candidate_needs_gate)] = self._vsa_candidate_needs_gate
+        attention.remove_schedule_candidate_check(old._sla_candidate_check)
+        attention.remove_schedule_candidate_check(old._vsa_candidate_needs_gate)
         attention.add_schedule_candidate_check(self._check_vdn_candidate)
 
     def rms_norm_eps(self, norm: torch.nn.Module) -> float | None:
@@ -170,7 +154,10 @@ class OmniVDNAttention(vdn_attention):
         return super().rms_norm_eps(norm)
 
     def _matches_window(self, spec: Any) -> bool:
-        return self._vdn_window == _window_request(spec)
+        requested = getattr(spec, "vdn_npu_provider", None)
+        if requested in (None, "auto"):
+            return self.options.window_backend == "flash_attn"
+        return self.options.window_backend == requested
 
     def _check_vdn_candidate(self, record: ScheduleCandidate) -> str | None:
         reason = _vdn_requires_vdnh3_candidate(record)
@@ -206,11 +193,7 @@ class OmniVDNAttention(vdn_attention):
         ):
             raise ValueError(f"{self._prefix} needs one complete VDN window without reference KV shortcuts")
         _, backend, spec = self.attention.effective_attention()
-        if (
-            backend is None
-            or backend.get_name() != "VDNH3_ATTN"
-            or not self._matches_window(spec)
-        ):
+        if backend is None or backend.get_name() != "VDNH3_ATTN" or not self._matches_window(spec):
             raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
         qkv = self.qkv_proj(x)
         qkv = qkv[0] if isinstance(qkv, tuple) else qkv

@@ -140,7 +140,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
-from .ascend_vdn_config import AscendVDNOffloadConfig
+from .ascend_vdn_config import VDN_OFFLOAD, AscendVDNOffloadConfig
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -197,8 +197,8 @@ from .lora import (
     parse_pika_turbo_filename,
 )
 from .minimax_h3_blocks import (
+    MiniMaxH3AttentionBase,
     _attention_isolates_packed_requests,
-    _is_attention_layer,
 )
 from .minimax_h3_transformer import MiniMaxH3DiTModel
 from .npu.lora import (
@@ -1325,7 +1325,7 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
-        self._ascend_vdn_offload = AscendVDNOffloadConfig.from_additional_config(additional_config)
+        streaming = VDN_OFFLOAD in additional_config
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
@@ -1645,7 +1645,7 @@ class MiniMaxH3Pipeline(
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if self._ascend_vdn_offload is not None or file_backed else nullcontext():
+        with torch.device("meta") if streaming or file_backed else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
@@ -1687,7 +1687,9 @@ class MiniMaxH3Pipeline(
         if self._vdn is not None:
             if modular:
                 raise ValueError("VDN-H3 requires the native MiniMax-H3 checkpoint partitions")
-            self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
+            self._ascend_vdn_offload = self._vdn.check_serving_contract(
+                partition=self.partition, od_config=od_config
+            )
             logger.info(
                 "VDN-H3 %s: base DiT=%s, requested revision=%s, FL2VA-trained adapter=%s",
                 "experimental transfer to native Ref2VA" if self.partition == "ref2va" else "FL2VA",
@@ -1718,7 +1720,7 @@ class MiniMaxH3Pipeline(
                     )
                 self._file_backed_weight_names = {f"transformer.{name}" for name in names}
                 self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
-        elif self._ascend_vdn_offload is not None:
+        elif streaming:
             raise ValueError("Ascend VDN weight streaming requires a compatible VDN adapter")
         if self._vdn is None and not modular:
             self._regenerate = self._load_refinement_adapter(od_config)
@@ -5439,7 +5441,7 @@ class MiniMaxH3Pipeline(
         cu_seqlens outright — either would silently attend across request
         boundaries.
         """
-        attentions = [module for module in transformer.modules() if _is_attention_layer(module)]
+        attentions = [module for module in transformer.modules() if isinstance(module, MiniMaxH3AttentionBase)]
         if not attentions:
             return False
         # Each layer is checked against the backend it runs under the published progress: inside a

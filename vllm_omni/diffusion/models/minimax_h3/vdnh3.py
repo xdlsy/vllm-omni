@@ -56,7 +56,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-from .ascend_vdn_config import AscendVDNOffloadConfig
+from .ascend_vdn_config import VDN_OFFLOAD, AscendVDNOffloadConfig
 from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
@@ -293,9 +293,19 @@ class VDNCheckpoint:
             len(self._fused),
             len(self._branch_names),
         )
+        self.release_loras()
+
+    def release_loras(self) -> None:
+        """Release adapter tensors after fusion or validated overlay installation."""
         self._loras.clear()
 
-    def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
+    @property
+    def overlay_sources(self) -> tuple[Path, set[str]]:
+        return self._branch_file, set(self._loras)
+
+    def check_serving_contract(
+        self, *, partition: str, od_config: OmniDiffusionConfig
+    ) -> AscendVDNOffloadConfig | None:
         if partition not in _PARTITION_TASKS:
             raise ValueError("VDN-H3 requires a single native FL2VA or Ref2VA partition")
         if partition == "ref2va" and str(od_config.task_type).lower() != "ref2va":
@@ -307,41 +317,21 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        ulysses = int(getattr(parallel, "ulysses_degree", 1) or 1)
-        pure_ulysses = all(int(getattr(parallel, name, 1) or 1) == 1 for name in ("ring_degree", "allgather_degree"))
-        additional = getattr(od_config, "additional_config", None) or {}
-        weight_streaming = AscendVDNOffloadConfig.from_additional_config(additional)
+        weight_streaming = AscendVDNOffloadConfig.from_additional_config(getattr(od_config, "additional_config", None))
+        resolved_offload = resolve_offload(od_config)
+        dit_offloaded = resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT)
+        degrees = tuple(int(getattr(parallel, k, 1) or 1) for k in ("ulysses_degree", "ring_degree", "allgather_degree"))
         if weight_streaming is not None:
-            tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
-            if not (
-                partition == "ref2va" and current_omni_platform.is_npu() and pure_ulysses and ulysses == 8 and tp == 1
-            ):
+            if degrees != (8, 1, 1):
                 raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
-            if (
-                getattr(parallel, "ulysses_mode", "strict") != "strict"
-                or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
-                or getattr(parallel, "ulysses_overlap_chunks", 0) != 0
-            ):
-                raise ValueError("Ascend VDN weight streaming requires strict Ulysses with unchunked HCCL all-to-all")
-            if (
-                not getattr(od_config, "enforce_eager", False)
-                or getattr(od_config, "step_execution", False)
-                or getattr(od_config, "streaming_output", False)
-            ):
-                raise ValueError("Ascend VDN weight streaming requires eager, non-streaming full-request execution")
-        elif not pure_ulysses or ulysses != 1:
+            weight_streaming.check_execution(
+                od_config,
+                native_ref2va=partition == "ref2va" and current_omni_platform.is_npu(),
+                dit_offloaded=dit_offloaded,
+            )
+        elif degrees != (1, 1, 1):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
 
-        resolved_offload = resolve_offload(od_config)
-        if weight_streaming is not None and (
-            (resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT))
-            or additional.get("minimax_h3_file_backed_offload")
-            or getattr(parallel, "use_hsdp", False)
-            or getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled"
-            or getattr(od_config, "weight_transfer_config", None) is not None
-            or getattr(od_config, "weight_sharing", None) is not None
-        ):
-            raise ValueError("Ascend VDN weight streaming cannot be combined with another DiT weight owner")
         if resolved_offload.strategy is OffloadStrategy.SUBMODULE:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
@@ -363,11 +353,12 @@ class VDNCheckpoint:
         if partition == "ref2va" or current_omni_platform.is_npu():
             if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA requires BF16 weights")
-            if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
+            if dit_offloaded:
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA requires a resident DiT")
             if getattr(od_config, "step_execution", False) and getattr(od_config, "max_num_seqs", 1) != 1:
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA supports single-request step execution only")
         self.supported_tasks = _PARTITION_TASKS[partition]
+        return weight_streaming
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
         if task not in self.supported_tasks:
@@ -415,7 +406,7 @@ def resolve_vdn_mindiesd(
         checkpoint.config,
         arch(),
         linear_backend=linear,
-        streaming="minimax_h3_ascend_vdn_offload" in additional,
+        streaming=VDN_OFFLOAD in additional,
         spec=_resolve_dit_attention_spec(od_config),
     )
 

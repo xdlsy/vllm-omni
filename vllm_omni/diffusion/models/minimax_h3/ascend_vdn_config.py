@@ -3,9 +3,12 @@
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+VDN_OFFLOAD = "minimax_h3_ascend_vdn_offload"
 
 
 class AscendVDNOffloadConfig(BaseModel):
@@ -26,5 +29,30 @@ class AscendVDNOffloadConfig(BaseModel):
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "AscendVDNOffloadConfig | None":
-        key = "minimax_h3_ascend_vdn_offload"
-        return cls.model_validate(config[key]) if config is not None and key in config else None
+        return cls.model_validate(config[VDN_OFFLOAD]) if config and VDN_OFFLOAD in config else None
+
+    def check_execution(self, config: Any, *, native_ref2va: bool, dit_offloaded: bool) -> None:
+        parallel = config.parallel_config
+        if not native_ref2va or getattr(parallel, "tensor_parallel_size", 1) != 1:
+            raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+        if (
+            getattr(parallel, "ulysses_mode", "strict") != "strict"
+            or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
+            or getattr(parallel, "ulysses_overlap_chunks", 0)
+        ):
+            raise ValueError("Ascend VDN weight streaming requires strict Ulysses with unchunked HCCL all-to-all")
+        if (
+            not getattr(config, "enforce_eager", False)
+            or getattr(config, "step_execution", False)
+            or getattr(config, "streaming_output", False)
+        ):
+            raise ValueError("Ascend VDN weight streaming requires eager, non-streaming full-request execution")
+        if (
+            dit_offloaded
+            or config.additional_config.get("minimax_h3_file_backed_offload")
+            or getattr(parallel, "use_hsdp", False)
+            or getattr(config, "host_weight_runtime_mode", "disabled") != "disabled"
+            or getattr(config, "weight_transfer_config", None) is not None
+            or getattr(config, "weight_sharing", None) is not None
+        ):
+            raise ValueError("Ascend VDN weight streaming cannot be combined with another DiT weight owner")

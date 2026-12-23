@@ -141,9 +141,8 @@ def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate) -> str | None:
     )
 
 
-def _is_attention_layer(module: nn.Module) -> bool:
-    """A ``MiniMaxH3Attention``, or the MindIE-SD VDN layer that replaces one at ``blocks[i].attn``."""
-    return isinstance(module, MiniMaxH3Attention) or getattr(module, "h3_attention", False)
+class MiniMaxH3AttentionBase(nn.Module):
+    """Common type for native and SDK attention layers in the H3 module tree."""
 
 
 @dataclass
@@ -207,7 +206,7 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
     return RMSNorm(size, eps=eps, dtype=dtype)
 
 
-class MiniMaxH3Attention(nn.Module):
+class MiniMaxH3Attention(MiniMaxH3AttentionBase):
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
     vsa_tile_size: int = 64
