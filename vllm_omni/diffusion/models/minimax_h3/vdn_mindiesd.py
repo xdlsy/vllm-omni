@@ -9,8 +9,8 @@ both branches at startup and returns one [L, hidden] tensor on each forward.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import torch
 from mindiesd.layers.flash_attn import vdn_attention
@@ -36,16 +36,35 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.layer import ScheduleCandidate
 
 
-def sdk_config(config: VDNConfig, arch: Any) -> dict[str, Any]:
-    """The checkpoint's window and recurrence options over the DiT dimensions."""
-    return dict(
-        hidden_size=arch.hidden_size,
-        num_heads=arch.num_attention_heads,
-        head_dim=arch.attention_head_dim,
-        qk_norm_eps=arch.qk_norm_eps,
-        rotary_dim=6 * arch.rope_inv_freq_len,
-        scale=arch.attention_head_dim**-0.5,
-        **asdict(config),
+class MindIEVDN(TypedDict):
+    """Shared MindIE-SD constructor arguments for the DiT blocks."""
+
+    config: dict[str, Any]
+    window_backend: str | None
+    linear_backend: str | None
+    streaming: bool
+    parallel: dict[str, Any] | None
+
+
+def sdk_config(
+    config: VDNConfig, arch: Any, *, linear_backend: str | None, spec: Any, streaming: bool
+) -> MindIEVDN:
+    tp = get_tp_group().device_group if get_tensor_model_parallel_world_size() > 1 else None
+    ulysses = get_sp_group().ulysses_group if get_sequence_parallel_world_size() > 1 else None
+    return MindIEVDN(
+        config=dict(
+            hidden_size=arch.hidden_size,
+            num_heads=arch.num_attention_heads,
+            head_dim=arch.attention_head_dim,
+            qk_norm_eps=arch.qk_norm_eps,
+            rotary_dim=6 * arch.rope_inv_freq_len,
+            scale=arch.attention_head_dim**-0.5,
+            **asdict(config),
+        ),
+        window_backend=getattr(spec, "vdn_npu_provider", None),
+        linear_backend=linear_backend,
+        streaming=streaming,
+        parallel=None if tp is None and ulysses is None else dict(tp_group=tp, ulysses_group=ulysses),
     )
 
 
@@ -78,43 +97,6 @@ def _layer_factory(prefix: str, quant_config: QuantizationConfig | None) -> Call
     return factory
 
 
-def _sdk_parallel(sp_size: int) -> dict[str, Any] | None:
-    """The resident TP and Ulysses process groups; an absent group means size one."""
-    tp = get_tp_group().device_group if get_tensor_model_parallel_world_size() > 1 else None
-    ulysses = get_sp_group().ulysses_group if sp_size > 1 else None
-    return None if tp is None and ulysses is None else dict(tp_group=tp, ulysses_group=ulysses)
-
-
-@dataclass(frozen=True)
-class MindIEVDN:
-    """Startup options every DiT layer shares when it delegates VDN to MindIE-SD."""
-
-    config: dict[str, Any]
-    window_backend: str | None
-    linear_backend: str | None
-    streaming: bool
-    parallel: dict[str, Any] | None
-
-    @classmethod
-    def from_config(
-        cls,
-        config: VDNConfig,
-        arch: Any,
-        *,
-        linear_backend: str | None,
-        spec: Any,
-        streaming: bool,
-    ) -> MindIEVDN:
-        sp_size = get_sequence_parallel_world_size()
-        return cls(
-            config=sdk_config(config, arch),
-            window_backend=getattr(spec, "vdn_npu_provider", None),
-            linear_backend=linear_backend,
-            streaming=streaming,
-            parallel=_sdk_parallel(sp_size),
-        )
-
-
 class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
     """A DiT block's attention whose complete VDN hybrid runs in MindIE-SD.
 
@@ -128,12 +110,8 @@ class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
         if backend != "VDNH3_ATTN":
             raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {old._prefix} resolved {backend}")
         super().__init__(
-            config=runtime.config,
-            window_backend=runtime.window_backend,
-            linear_backend=runtime.linear_backend,
-            streaming=runtime.streaming,
+            **runtime,
             laser_input_scale=MINIMAX_H3_LASER_INPUT_SCALE,
-            parallel=runtime.parallel,
             layer_factory=_layer_factory(old._prefix, old._gate_quant_config),
             q_norm=old.q_norm,
             k_norm=old.k_norm,

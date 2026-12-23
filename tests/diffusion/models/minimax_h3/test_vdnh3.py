@@ -290,13 +290,15 @@ def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides,
         ({}, None),
         ({"npu": False}, "native Ref2VA"),
         ({"partition": "fl2va"}, "native Ref2VA"),
-        ({"ulysses_degree": 1}, "SP8"),
-        ({"tensor_parallel_size": 2}, "TP1"),
-        ({"ulysses_mode": "advanced_uaa"}, "strict Ulysses"),
-        ({"ulysses_a2a_backend": "copy_engine"}, "strict Ulysses"),
-        ({"ulysses_overlap_chunks": 2}, "strict Ulysses"),
+        ({"parallel": {"ulysses_degree": 1}}, "SP8"),
+        ({"parallel": {"ring_degree": 2}}, "SP8"),
+        ({"parallel": {"allgather_degree": 2}}, "SP8"),
+        ({"parallel": {"tensor_parallel_size": 2}}, "TP1"),
+        ({"parallel": {"ulysses_mode": "advanced_uaa"}}, "strict Ulysses"),
+        ({"parallel": {"ulysses_a2a_backend": "copy_engine"}}, "strict Ulysses"),
+        ({"parallel": {"ulysses_overlap_chunks": 2}}, "strict Ulysses"),
         ({"enable_cpu_offload": True}, "another DiT weight owner"),
-        ({"minimax_h3_file_backed_offload": True}, "another DiT weight owner"),
+        ({"additional": {"minimax_h3_file_backed_offload": True}}, "another DiT weight owner"),
         ({"step_execution": True}, "full-request execution"),
         ({"streaming_output": True}, "full-request execution"),
     ],
@@ -304,20 +306,20 @@ def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides,
 def test_vdn_streaming_contract(tmp_path, monkeypatch, settings, error):
     _write_artifact(tmp_path)
     ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
-    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: settings.get("npu", True))
-    partition = settings.get("partition", "ref2va")
-    config = _serving_config(partition, enforce_eager=True)
-    config.parallel_config.ulysses_degree = 8
-    config.additional_config = {
-        "minimax_h3_ascend_vdn_offload": dict(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path)
-    }
-    for key, value in settings.items():
-        if key.startswith(("ulysses_", "tensor_parallel_")):
-            setattr(config.parallel_config, key, value)
-        elif key.startswith("minimax_"):
-            config.additional_config[key] = value
-        elif key not in ("partition", "npu"):
-            setattr(config, key, value)
+    options = settings.copy()
+    npu = options.pop("npu", True)
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: npu)
+    partition = options.pop("partition", "ref2va")
+    config = _serving_config(
+        partition,
+        parallel_config=SimpleNamespace(**({"ulysses_degree": 8} | options.pop("parallel", {}))),
+        additional_config={
+            "minimax_h3_ascend_vdn_offload": dict(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path),
+            **options.pop("additional", {}),
+        },
+        enforce_eager=True,
+        **options,
+    )
     if error is None:
         assert ckpt.check_serving_contract(partition=partition, od_config=config).num_slots == 3
     else:

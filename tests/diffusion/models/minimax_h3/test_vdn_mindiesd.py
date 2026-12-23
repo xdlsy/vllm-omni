@@ -252,11 +252,11 @@ def test_fla_npu_accepts_weight_streaming_on_ascend(sdk, monkeypatch):
 def test_runtime_maps_the_checkpoint_and_window_options(sdk):
     spec = SimpleNamespace(vdn_npu_provider="laser")
     runtime = resolve("torch", spec=spec)
-    assert runtime.linear_backend == "torch"
-    assert runtime.window_backend == "laser"
-    assert runtime.parallel is None
-    assert runtime.config["rotary_dim"] == 6
-    assert runtime.config["num_heads"] == HEADS
+    assert runtime["linear_backend"] == "torch"
+    assert runtime["window_backend"] == "laser"
+    assert runtime["parallel"] is None
+    assert runtime["config"]["rotary_dim"] == 6
+    assert runtime["config"]["num_heads"] == HEADS
 
 
 def test_installation_requires_the_vdnh3_backend(sdk):
@@ -376,7 +376,7 @@ def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch):
     monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=group))
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     runtime = resolve("fla_npu")
-    assert runtime.parallel == {"tp_group": None, "ulysses_group": group}
+    assert runtime["parallel"] == {"tp_group": None, "ulysses_group": group}
     layer = install(runtime)
     assert layer.attention.skip_sequence_parallel
     x = torch.zeros(ROWS // 8, HIDDEN, dtype=torch.bfloat16)
