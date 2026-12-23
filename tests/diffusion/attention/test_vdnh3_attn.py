@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     VDNAttentionBackend,
@@ -15,6 +18,7 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     windowed_attention,
 )
 from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -41,10 +45,77 @@ def _sdpa(q, k, v, mask=None):
     return out.transpose(1, 2)
 
 
+@pytest.mark.parametrize("field", ["vdn_npu_provider", "vdn_npu_sparsity"])
+def test_vdn_options_require_vdn_backend(field):
+    with pytest.raises(ValueError, match="VDNH3_ATTN"):
+        AttentionSpec(backend="FLASH_ATTN", **{field: "custom"})
+
+
 def test_vdn_backend_is_registered():
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_path().endswith("vdnh3_attn.VDNAttentionBackend")
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_class().supports_multi_doc_packed_varlen() is False
     assert "xpu" in VDNAttentionBackend.supported_platforms
+
+
+@pytest.mark.parametrize(
+    ("provider", "sparsity"),
+    [(None, None), ("flash_attn", None), ("laser", None), ("eagle_bsa", 0.8), ("custom", None)],
+)
+def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity):
+    from vllm_omni.diffusion.attention.backends import vdnh3_attn, vdnh3_npu
+
+    options = {} if provider is None else {"vdn_npu_provider": provider}
+    if sparsity is not None:
+        options["vdn_npu_sparsity"] = sparsity
+    config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
+    spec, _ = config.resolve_with_source("minimax_h3.dit")
+    assert spec.backend_kwargs() == (options or None)
+    assert "npu" in VDNAttentionBackend.supported_platforms
+    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
+    calls = []
+
+    def resolve(**kwargs):
+        assert kwargs["window_backend"] == provider
+        assert kwargs["sparsity"] == (sparsity or 0.0)
+        assert kwargs["head_dim"] == 128
+        calls.append("resolve")
+        return SimpleNamespace(window_backend="selected_by_sd", sparsity=0.25)
+
+    def execute(query, key, value, groups, used, **kwargs):
+        assert kwargs["backend"] == "selected_by_sd"
+        assert kwargs["sparsity"] == 0.25
+        assert kwargs["scale"] == 0.125
+        assert kwargs["laser_input_scale"] == 8.0
+        assert used == 5
+        calls.append("execute")
+        return query
+
+    monkeypatch.setattr(vdnh3_npu, "_window_sdk", lambda: (resolve, execute))
+    impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs=spec.backend_kwargs())
+    assert calls == ([] if provider is None else ["resolve"])
+    window = VDNLayout(5, 1, 2, 3, 1, 1, 1, 0)
+    q = torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16)
+    dense = AttentionMetadata(extra={"valid_kv_length": 5})
+    monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata: metadata)
+    assert impl.forward_npu(q, q, q, dense) is dense
+    assert calls == ([] if provider is None else ["resolve"])
+    metadata = AttentionMetadata(extra={"vdn_window": window, "laser_input_scale": 8.0})
+    assert impl.forward_npu(q, q, q, metadata).data_ptr() == q.data_ptr()
+    assert calls == ["resolve", "execute"]
+
+
+def test_vdn_window_propagates_sdk_rejection(monkeypatch):
+    from vllm_omni.diffusion.attention.backends import vdnh3_attn, vdnh3_npu
+
+    def reject(**kwargs):
+        assert kwargs["window_backend"] == "custom"
+        raise ValueError("unsupported by SD")
+
+    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(vdnh3_npu, "_window_sdk", lambda: (reject, None))
+    spec = AttentionSpec(backend="VDNH3_ATTN", vdn_npu_provider="custom")
+    with pytest.raises(ValueError, match="unsupported by SD"):
+        VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs=spec.backend_kwargs())
 
 
 @pytest.mark.parametrize("anchor_frames", ["none", "columns", "rows", "both"])

@@ -67,6 +67,23 @@ The checkpoint is a DMD student distilled at 8 steps with H3's default video
 and audio flow shifts of 12 and 3 and the Euler sampler. Requests with a
 different step count, shift, or sampler are rejected.
 
+## Ascend window attention
+
+Use BF16 and one packed request per DiT forward. Install MindIE-SD with
+`resolve_vdn_backends` and `vdn_window_attention` in `mindiesd.layers.flash_attn`.
+Without window metadata the backend keeps the original dense execution path.
+
+For an explicit provider, configure the DiT role on the server.
+
+```bash
+--diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"flash_attn"}}}'
+```
+
+MindIE-SD selects Flash Attention by default. Set `vdn_npu_provider` to
+`laser` or `eagle_bsa` to request the corresponding operator. MindIE-SD
+validates the request and reports unsupported combinations. Eagle pruning
+requires a positive `vdn_npu_sparsity`; validate quality on your workload.
+
 ## Window layout
 
 The packed DiT sequence is `[text | conditions | audio | video | padding]`.
