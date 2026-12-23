@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
+from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _AscendVDNWeightOffloader
 from vllm_omni.quantization.activation_cache import dynamic_int8_activation, reuse_dynamic_int8
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -88,6 +89,198 @@ def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypat
         assert torch.equal(reloaded, linear(time))
         assert not torch.equal(reloaded, cached)
         assert cache.misses == 2
+
+
+def test_streamed_adaln_projection_hits_across_two_rounds(monkeypatch) -> None:
+    import vllm.distributed as parallel
+
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _bind_host_adaln
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3AdalnProj
+
+    class Projection(nn.Linear):
+        def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
+            return super().forward(x), None
+
+    monkeypatch.setattr(parallel, "get_tensor_model_parallel_world_size", lambda: 1)
+    cache = ExactProjectionCache(max_bytes=1024)
+    cache.offload_weights = False
+    proj = MiniMaxH3AdalnProj.__new__(MiniMaxH3AdalnProj)
+    nn.Module.__init__(proj)
+    proj._adaln_cache = cache
+    proj._offload_weights = False
+    proj._online_checkpoint = False
+    proj._weight_stager = None
+    proj._cache_name = "blocks.0.adaln_proj.linear"
+    proj.modality_num = 1
+    proj.expand_ratio = 2
+    proj.hidden_size = 3
+    proj.linear = Projection(5, 6, bias=False, dtype=torch.bfloat16)
+    model = SimpleNamespace(
+        adaln_cache=cache,
+        blocks=[SimpleNamespace(adaln_proj=proj)],
+        final_layer=SimpleNamespace(adaln_proj=nn.Identity()),
+    )
+    weights = proj.linear.weight.detach().clone()
+    embedding = torch.arange(5, dtype=torch.float32).view(1, 5)
+    with torch.no_grad():
+        _bind_host_adaln(model, {})
+        cache.prepare(embedding)
+        expected = proj(embedding)
+        for _ in range(2):
+            proj.linear.weight = nn.Parameter(weights.clone())
+            cache.prepare(embedding)
+            for actual, reference in zip(proj(embedding), expected, strict=True):
+                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+        assert cache.hits == 2
+        proj.linear.weight.add_(2)
+        _bind_host_adaln(model, {})
+        cache.prepare(embedding)
+        assert not torch.equal(proj(embedding)[0], expected[0])
+
+
+class _CpuAdalnLinear(nn.Linear):
+    def __init__(self, in_features, out_features, *, bias, params_dtype, **kwargs):
+        super().__init__(in_features, out_features, bias=bias, dtype=params_dtype)
+
+    def forward(self, x):
+        return super().forward(x), None
+
+
+def _adaln_slot_model(monkeypatch, budget):
+    import vllm.distributed as parallel
+
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+
+    monkeypatch.setattr(parallel, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(blocks, "ColumnParallelLinear", _CpuAdalnLinear)
+    model = nn.Module()
+    model.arch = SimpleNamespace(hidden_size=3, time_embed_dim=5)
+    model.adaln_cache = blocks.MiniMaxH3RuntimeAdalnCache(max_bytes=budget)
+    model.blocks = nn.ModuleList([nn.Module() for _ in range(3)])
+    model.final_layer = nn.Module()
+    prefixes = ("blocks.0", "blocks.1", "blocks.2", "final_layer")
+    for prefix in prefixes:
+        holder = model.get_submodule(prefix)
+        holder.adaln_proj = blocks.MiniMaxH3AdalnProj(
+            model.arch, 6, None, expand_ratio=2, modality_num=1,
+            prefix=f"{prefix}.adaln_proj", adaln_cache=model.adaln_cache,
+        )
+    return model
+
+
+def _adaln_slot_manifest(model, path, *, changed=False):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload.checkpoint import _partition_weights
+    from vllm_omni.diffusion.models.minimax_h3.offload_manifest import read_weight_shard
+
+    params = dict(model.named_parameters())
+    values = {name: torch.full(value.shape, i + 1, dtype=value.dtype) for i, (name, value) in enumerate(params.items())}
+    if changed:
+        values["blocks.0.adaln_proj.linear.weight"].add_(4)
+    save_file(values, path)
+    sources, shard = read_weight_shard(path.resolve())
+    blocks, resident, _, _ = _partition_weights(len(model.blocks), params, {}, sources, offload_adaln=False)
+    return dict(model_path=path.parent, blocks=blocks, resident_tensors=resident, shards=[shard]), values
+
+
+def _run_adaln_slots(model, offloader, embedding, values):
+    pointers = []
+    with offloader.run():
+        model.adaln_cache.prepare(embedding)
+        for i in range(len(model.blocks)):
+            with offloader.layer(i) as block:
+                pointers.append(block.adaln_proj.linear.weight.data_ptr())
+                _check_adaln_projection(block, f"blocks.{i}", embedding, values)
+        _check_adaln_projection(model.final_layer, "final_layer", embedding, values)
+    assert pointers[0] == pointers[2] != pointers[1]
+    offloader.park_device()
+    assert all(parameter.is_meta for parameter in model.parameters())
+
+
+def _check_adaln_projection(block, prefix, embedding, values):
+    name = f"{prefix}.adaln_proj.linear"
+    reference = nn.functional.linear(
+        nn.functional.silu(embedding).to(torch.bfloat16), values[f"{name}.weight"], values[f"{name}.bias"]
+    )
+    assert torch.equal(torch.cat(block.adaln_proj(embedding), dim=-1), reference)
+
+
+@pytest.mark.parametrize("budget,warm_hits", [(0, 0), (12, 1), (128, 4)])
+def test_streamed_adaln_real_slots_and_generation_change(tmp_path, monkeypatch, budget, warm_hits) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.ascend_vdn_offload import _bind_host_adaln
+
+    class CpuStream:
+        def __init__(self, device):
+            assert torch.device(device).type == "cpu"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+        def wait_event(self, _event):
+            pass
+
+    with torch.device("meta"):
+        model = _adaln_slot_model(monkeypatch, budget)
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *a, pin_memory=False, **kw: empty(*a, **kw))
+    monkeypatch.setattr(torch, "Stream", CpuStream)
+    monkeypatch.setattr(torch, "Event", CpuStream)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda _: None)
+    monkeypatch.setattr(torch.accelerator, "current_stream", CpuStream)
+    monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "0")
+    cache = model.adaln_cache
+    embedding = torch.arange(5, dtype=torch.float32).reshape(1, 5)
+    manifest, values = _adaln_slot_manifest(model, tmp_path / "base.safetensors")
+    offloader = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    _bind_host_adaln(model, {})
+    try:
+        _run_adaln_slots(model, offloader, embedding, values)
+        assert cache.hits == 0
+        assert cache.misses == (4 if budget else 0)
+        assert cache._bytes == 12 * warm_hits
+        _run_adaln_slots(model, offloader, embedding.clone(), values)
+        assert cache.hits == warm_hits
+        _run_adaln_slots(model, offloader, embedding + 1, values)
+        assert cache.hits == warm_hits
+    finally:
+        offloader.deactivate()
+
+    manifest, values = _adaln_slot_manifest(model, tmp_path / "updated.safetensors", changed=True)
+    updated = _AscendVDNWeightOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    _bind_host_adaln(model, {})
+    assert cache._bytes == 0
+    try:
+        _run_adaln_slots(model, updated, embedding, values)
+        assert cache.hits == warm_hits
+    finally:
+        updated.deactivate()
+
+
+def test_resident_adaln_weight_mutation_invalidates_cached_projection(monkeypatch) -> None:
+    model = _adaln_slot_model(monkeypatch, 128)
+    cache = model.adaln_cache
+    projection = model.blocks[0].adaln_proj
+    embedding = torch.arange(5, dtype=torch.float32).reshape(1, 5)
+    with torch.no_grad():
+        cache.prepare(embedding)
+        first = torch.cat(projection(embedding), dim=-1)
+        assert torch.equal(torch.cat(projection(embedding), dim=-1), first)
+        projection.linear.weight.add_(1)
+        expected = projection.linear(nn.functional.silu(embedding).to(torch.bfloat16))[0]
+        assert not torch.equal(first, expected)
+        assert torch.equal(torch.cat(projection(embedding), dim=-1), expected)
+    assert (cache.hits, cache.misses) == (1, 2)
 
 
 def test_mlp_fused_route_consumes_fc1_once_and_keeps_fc2(monkeypatch) -> None:
