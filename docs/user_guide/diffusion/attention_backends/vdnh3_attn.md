@@ -86,10 +86,10 @@ Laser. MindIE-SD rejects unsupported backends and incompatible settings.
 
 On Ascend, the VDN checkpoint uses MindIE-SD for both branches. Install a
 version exposing `mindiesd.layers.flash_attn.vdn_attention`.
-The SDK selects FLA-NPU by default on Ascend. Install its
-matching VDN frontend and device operator. To request Torch for the
-linear branch on a resident model, set
-`--additional-config '{"minimax_h3_vdn_mindiesd":"torch"}'`.
+The linear branch defaults to `torch` and runs without FLA-NPU on a resident
+model with SP1. The only other choice is `fla_npu`, required for SP8 or
+weight streaming. Install the matching VDN frontend and device operator
+and set `--additional-config '{"minimax_h3_vdn_mindiesd":"fla_npu"}'`.
 Missing dependencies and invalid combinations raise an error.
 
 DiT blocks use the same window settings. Scheduled candidates

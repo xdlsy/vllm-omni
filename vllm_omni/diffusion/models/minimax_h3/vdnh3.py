@@ -395,7 +395,7 @@ VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
 
 
 def resolve_vdn_mindiesd(
-    od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any], *, dynamic_video: bool
+    od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any]
 ) -> Any | None:
     """Use MindIE-SD for Ascend VDN, leaving other platforms native unless explicitly requested."""
     additional = getattr(od_config, "additional_config", None) or {}
@@ -417,7 +417,6 @@ def resolve_vdn_mindiesd(
         linear_backend=linear,
         streaming="minimax_h3_ascend_vdn_offload" in additional,
         spec=_resolve_dit_attention_spec(od_config),
-        dynamic_video=dynamic_video,
     )
 
 

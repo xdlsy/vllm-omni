@@ -98,7 +98,6 @@ class MindIEVDN:
     window_backend: str
     linear_backend: str | None
     streaming: bool
-    dynamic_video: bool
     parallel: dict[str, Any] | None
     sp_size: int
 
@@ -110,7 +109,6 @@ class MindIEVDN:
         *,
         linear_backend: str | None,
         spec: Any,
-        dynamic_video: bool,
         streaming: bool,
     ) -> MindIEVDN:
         sp_size = get_sequence_parallel_world_size()
@@ -119,7 +117,6 @@ class MindIEVDN:
             window_backend=_window_request(spec),
             linear_backend=linear_backend,
             streaming=streaming,
-            dynamic_video=dynamic_video,
             parallel=_sdk_parallel(sp_size),
             sp_size=sp_size,
         )
@@ -147,7 +144,6 @@ class OmniVDNAttention(vdn_attention):
             linear_backend=runtime.linear_backend,
             streaming=runtime.streaming,
             laser_input_scale=MINIMAX_H3_LASER_INPUT_SCALE,
-            dynamic_video=runtime.dynamic_video,
             parallel=runtime.parallel,
             layer_factory=_layer_factory(old._prefix, old._gate_quant_config),
             q_norm=old.q_norm,

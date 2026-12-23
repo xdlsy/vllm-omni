@@ -55,7 +55,6 @@ class SDKLayer(nn.Module):
         linear_backend,
         streaming,
         laser_input_scale,
-        dynamic_video,
         parallel,
         layer_factory,
         q_norm,
@@ -72,7 +71,6 @@ class SDKLayer(nn.Module):
             linear_backend=linear_backend,
             streaming=streaming,
             laser_input_scale=laser_input_scale,
-            dynamic_video=dynamic_video,
             parallel=parallel,
         )
         self.calls = []
@@ -138,7 +136,7 @@ def sdk(monkeypatch):
     return module
 
 
-def resolve(linear, checkpoint=True, *, dynamic_video=False, spec=None, **additional):
+def resolve(linear, checkpoint=True, *, spec=None, **additional):
     config = {"minimax_h3_vdn_mindiesd": linear, **additional} if linear is not None else dict(additional)
     od_config = SimpleNamespace(
         additional_config=config,
@@ -151,7 +149,6 @@ def resolve(linear, checkpoint=True, *, dynamic_video=False, spec=None, **additi
         od_config,
         SimpleNamespace(config=vdnh3.VDNConfig(0, 1, "none", True, False, "alpha", ())) if checkpoint else None,
         lambda: arch,
-        dynamic_video=dynamic_video,
     )
 
 
@@ -218,9 +215,9 @@ def test_unset_switch_keeps_the_in_tree_path_off_ascend(monkeypatch):
 def test_npu_uses_sd_decisions_without_an_explicit_switch(sdk, monkeypatch):
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     assert resolve(None, checkpoint=False) is None
-    runtime = resolve(None, dynamic_video=True, **OFFLOAD)
+    runtime = resolve(None)
     options = install(runtime).options
-    assert options["streaming"] and options["dynamic_video"]
+    assert not options["streaming"]
     assert options["linear_backend"] is None and options["window_backend"] == "flash_attn"
 
 
@@ -240,9 +237,10 @@ def test_missing_sdk_is_reported(monkeypatch):
         resolve("torch")
 
 
-def test_fla_npu_accepts_dynamic_video_and_weight_streaming_on_ascend(sdk, monkeypatch):
+def test_fla_npu_accepts_weight_streaming_on_ascend(sdk, monkeypatch):
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
-    assert resolve("fla_npu", dynamic_video=True, **OFFLOAD) is not None
+    options = install(resolve("fla_npu", **OFFLOAD)).options
+    assert options["streaming"] and options["linear_backend"] == "fla_npu"
 
 
 def test_runtime_maps_the_checkpoint_and_window_options(sdk):
@@ -250,7 +248,7 @@ def test_runtime_maps_the_checkpoint_and_window_options(sdk):
     runtime = resolve("torch", spec=spec)
     assert runtime.linear_backend == "torch"
     assert runtime.window_backend == "laser"
-    assert runtime.parallel is None and runtime.sp_size == 1 and not runtime.dynamic_video
+    assert runtime.parallel is None and runtime.sp_size == 1
     assert runtime.config == dict(
         hidden_size=HIDDEN,
         num_heads=HEADS,

@@ -17,10 +17,9 @@ describes the attention window and provider choices.
 
 - A vLLM-Omni installation with the Ascend VDN integration, a compatible
     CANN and `torch_npu` stack, and Ascend Triton.
-- The [FLA-NPU VDN frontend](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
-    at [revision a1d5e6b](https://github.com/juyangokok/flash-linear-attention-npu/commit/a1d5e6bfb61ba7a3de46c609a53c9706f1c43766)
-    and its matching VDN operator. Install MindIE-SD's Laser operator for this example
-    and expose the matching custom operator directories to every worker.
+- An FLA-NPU wheel exposing `fla_npu.ops.ascendc.vdn_forward_from_features`
+    and the matching VDN operator for your device. Install MindIE-SD's Laser
+    operator for this example and expose both operators to every worker.
 - A local [MiniMax-H3 checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3).
     Set `MODEL_DIR` to the root containing `model_index.json` and `Ref2VA/`.
     Set `VDN_ADAPTER_DIR` to the `stage-dmd-step-250` directory from
@@ -43,7 +42,6 @@ prepared overlays. `num_slots` accepts 2 or 3 and defaults to 3. Every rank
 must be able to read the checkpoint and overlays.
 
 Use the same FLA-NPU frontend and operator revision on all ranks.
-`minimax_h3_vdn_dynamic_video` defaults to `false`.
 
 Ascend VDN delegates both branches to MindIE-SD by default. Install a
 build that exposes `vdn_attention` in
@@ -57,11 +55,14 @@ import json
 import sys
 
 fused, w8a8 = sys.argv[1:]
-print(json.dumps({"minimax_h3_ascend_vdn_offload": {
-    "fused_weights_dir": fused,
-    "w8a8_weights_dir": w8a8,
-    "num_slots": 3,
-}}))
+print(json.dumps({
+    "minimax_h3_vdn_mindiesd": "fla_npu",
+    "minimax_h3_ascend_vdn_offload": {
+        "fused_weights_dir": fused,
+        "w8a8_weights_dir": w8a8,
+        "num_slots": 3,
+    }
+}))
 PY
 )"
 

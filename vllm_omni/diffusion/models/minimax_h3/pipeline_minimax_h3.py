@@ -1679,16 +1679,10 @@ class MiniMaxH3Pipeline(
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
-        vdn_dynamic_video = additional_config.get("minimax_h3_vdn_dynamic_video", False)
-        if not isinstance(vdn_dynamic_video, bool):
-            raise ValueError("minimax_h3_vdn_dynamic_video must be a boolean")
-        if vdn_dynamic_video and (self._vdn is None or self.device.type != "npu"):
-            raise ValueError("minimax_h3_vdn_dynamic_video requires a VDN-H3 checkpoint on Ascend")
         vdn_sdk = resolve_vdn_mindiesd(
             od_config,
             self._vdn,
             lambda: self.transformer.arch,
-            dynamic_video=vdn_dynamic_video,
         )
         if self._vdn is not None:
             if modular:
