@@ -163,6 +163,7 @@ from .denoise_loop import (
     minimax_h3_denoise_loop,
     minimax_h3_prepare_denoise_rows,
 )
+from .dit_replay import DiTReplay, DiTReplayConfig
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
@@ -1716,6 +1717,29 @@ class MiniMaxH3Pipeline(
                 self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
         elif self._ascend_vdn_offload is not None:
             raise ValueError("Ascend VDN weight streaming requires a compatible VDN adapter")
+        if "minimax_h3_dit_replay" in additional_config:
+            replay = DiTReplayConfig.model_validate(additional_config["minimax_h3_dit_replay"])
+            if (
+                self._vdn is None
+                or self.partition != "ref2va"
+                or od_config.step_execution
+                or od_config.streaming_output
+                or not od_config.enforce_eager
+            ):
+                raise ValueError("DiT replay requires eager, non-streaming VDN Ref2VA full-request execution")
+            if replay.step > self._vdn.num_inference_steps:
+                raise ValueError("DiT replay step exceeds the VDN checkpoint's denoising steps")
+            replay_group = None
+            if dist.is_initialized():
+                if self.parallel_config.ulysses_degree > 1:
+                    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+                    replay_group = get_sp_group().cpu_group
+                else:
+                    from vllm.distributed import get_tp_group
+
+                    replay_group = get_tp_group().cpu_group
+            self.transformer.dit_replay = DiTReplay(replay, group=replay_group)
         if self._vdn is None and not modular:
             self._regenerate = self._load_refinement_adapter(od_config)
         if self._regenerate is not None:
@@ -4703,9 +4727,10 @@ class MiniMaxH3Pipeline(
         if quality_plan.cache_dit is not None and (
             getattr(self, "_file_backed_offload", False)
             or self._ascend_vdn_offload is not None
+            or getattr(self.transformer, "dit_replay", None) is not None
         ):
             raise OmniClientError(
-                "MiniMax H3 Cache-DiT cannot be combined with file-backed offload; use quality=lossless."
+                "MiniMax H3 Cache-DiT cannot be combined with file-backed offload or DiT replay; use quality=lossless."
             )
         if sampler == "heun" and quality_plan.cache_dit is not None:
             raise OmniClientError("Heun requires uncached model runs; set quality=lossless")
