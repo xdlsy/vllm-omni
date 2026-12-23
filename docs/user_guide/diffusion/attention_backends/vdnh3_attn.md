@@ -67,6 +67,36 @@ The checkpoint is a DMD student distilled at 8 steps with H3's default video
 and audio flow shifts of 12 and 3 and the Euler sampler. Requests with a
 different step count, shift, or sampler are rejected.
 
+## Ascend window attention
+
+Use BF16 and one packed request per DiT forward. The native Flash Attention
+window only needs a compatible `torch_npu` installation. For Laser and Eagle,
+install MindIE-SD with `validate_window_backend` and `vdn_window_attention`
+exported by `mindiesd.layers.flash_attn` and the corresponding custom operators.
+
+Use the same command as above with `--enforce-eager`. Replace the backend
+flag with this DiT-specific configuration for the Flash Attention baseline:
+
+```bash
+--diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"flash_attn"}}}'
+```
+
+| Provider | Window calculation | Ascend requirements |
+| --- | --- | --- |
+| `flash_attn` | Exact `torch_npu.npu_fusion_attention` over the window. This is the default | A2 or A5 with a compatible `torch_npu` build. No MindIE-SD dependency for window attention |
+| `laser` | Exact MindIE-SD Laser over the same window, with scoped KV reuse and bounded overflow recovery | A2 with the MindIE-SD Laser operator. A5 rejects this provider |
+| `eagle_bsa` | MindIE-SD Eagle over the window in TND layout | Compatible MindIE-SD build with Eagle for the target device |
+
+`VDNH3_ATTN` validates the explicitly selected Laser or Eagle provider at
+initialization. A missing or incompatible MindIE-SD operator raises an error.
+Select `flash_attn` to use native window attention. For Eagle,
+`vdn_npu_sparsity` defaults to 0. To evaluate pruning, set it explicitly in
+the DiT configuration.
+
+The provider selection affects the window branch only. Keep the original
+linear attention and model configuration. CPU tests cover window selection
+and packed layout handling. Quality and performance require device validation.
+
 ## Window layout
 
 The packed DiT sequence is `[text | conditions | audio | video | padding]`.

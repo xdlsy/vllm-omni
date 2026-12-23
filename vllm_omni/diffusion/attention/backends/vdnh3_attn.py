@@ -186,6 +186,8 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu():
+            return
         if current_omni_platform.is_xpu():
             # The window is exact dense attention; SDPA is always available on
             # XPU, while vLLM XPU FlashAttention is preferred when present.
@@ -210,6 +212,12 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
 
 class VDNAttentionImpl(FlashAttentionImpl):
+    _supported_kv_cache_dtypes = {
+        platform: dtypes
+        for platform, dtypes in FlashAttentionImpl._supported_kv_cache_dtypes.items()
+        if platform != "npu"
+    }
+
     def __init__(
         self,
         num_heads: int,
@@ -223,6 +231,11 @@ class VDNAttentionImpl(FlashAttentionImpl):
         role: str = "self",
         **extra_impl_args,
     ) -> None:
+        options = dict(backend_kwargs or {})
+        provider = options.pop("vdn_npu_provider", None)
+        sparsity = options.pop("vdn_npu_sparsity", None)
+        if (provider is not None or sparsity is not None) and not current_omni_platform.is_npu():
+            raise ValueError("vdn_npu_provider and vdn_npu_sparsity require an Ascend NPU")
         super().__init__(
             num_heads=num_heads,
             head_size=head_size,
@@ -231,10 +244,16 @@ class VDNAttentionImpl(FlashAttentionImpl):
             num_kv_heads=num_kv_heads,
             prefix=prefix,
             qkv_layout=qkv_layout,
-            backend_kwargs=backend_kwargs,
+            backend_kwargs=options or None,
             role=role,
             **extra_impl_args,
         )
+        self._vdn_npu_provider = provider
+        self._vdn_npu_sparsity = float(sparsity or 0.0)
+        if provider in ("laser", "eagle_bsa"):
+            from vllm_omni.diffusion.attention.backends.vdnh3_npu import prepare_vdn_npu_provider
+
+            prepare_vdn_npu_provider(provider, head_size, self._vdn_npu_sparsity)
         self._sdpa_fallback = SDPAImpl(
             num_heads=num_heads,
             head_size=head_size,
@@ -242,7 +261,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             causal=causal,
             num_kv_heads=num_kv_heads,
             prefix=prefix,
-            backend_kwargs=backend_kwargs,
+            backend_kwargs=options or None,
         )
 
     def _dense(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
@@ -324,14 +343,45 @@ class VDNAttentionImpl(FlashAttentionImpl):
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
         window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
-        if window is None:
+        if attn_metadata is None or window is None:
             return super().forward_npu(query, key, value, attn_metadata)
-        from vllm_omni.diffusion.models.minimax_h3.npu.vdn_npu import bsnd_attention_npu
+        if self._vdn_npu_provider is None:
+            from vllm_omni.diffusion.models.minimax_h3.npu.vdn_npu import bsnd_attention_npu
 
-        return self._forward_window(
+            return self._forward_window(
+                query,
+                key,
+                value,
+                window,
+                functools.partial(bsnd_attention_npu, softmax_scale=self.softmax_scale),
+            )
+        extra = attn_metadata.extra
+        if (
+            self.causal
+            or attn_metadata.attn_mask is not None
+            or attn_metadata.full_attn_spans is not None
+            or extra.get("kv_cache_dtype") not in (None, "auto", "float")
+            or extra.get("valid_kv_length", window.used) != window.used
+        ):
+            raise ValueError("VDNH3_ATTN on NPU requires the non-causal VDN window with unquantized packed Q/K/V")
+
+        from vllm_omni.diffusion.attention.backends.vdnh3_npu import vdn_window_attention_npu
+
+        logger.info_once(
+            "VDNH3_ATTN NPU provider=%s sparsity=%g frames=%d tokens/frame=%d used=%d",
+            self._vdn_npu_provider,
+            self._vdn_npu_sparsity,
+            window.num_frames,
+            window.tokens_per_frame,
+            window.used,
+        )
+        return vdn_window_attention_npu(
             query,
             key,
             value,
             window,
-            functools.partial(bsnd_attention_npu, softmax_scale=self.softmax_scale),
+            provider=self._vdn_npu_provider,
+            softmax_scale=self.softmax_scale,
+            laser_input_scale=float(extra.get("laser_input_scale") or 1.0),
+            sparsity=self._vdn_npu_sparsity,
         )
