@@ -409,13 +409,12 @@ def resolve_vdn_mindiesd(
         from .vdn_mindiesd import MindIEVDN
     except ImportError as exc:
         raise ImportError(
-            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with VDNAttention and resolve_vdn_backends: {exc}"
+            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with vdn_attention: {exc}"
         ) from exc
     return MindIEVDN.from_config(
         checkpoint.config,
         arch(),
         linear_backend=linear,
-        is_npu=is_npu,
         streaming="minimax_h3_ascend_vdn_offload" in additional,
         spec=_resolve_dit_attention_spec(od_config),
         dynamic_video=dynamic_video,

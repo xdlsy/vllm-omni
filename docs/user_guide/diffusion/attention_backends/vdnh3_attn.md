@@ -73,33 +73,27 @@ different step count, shift, or sampler are rejected.
 
 ## Ascend window attention
 
-Use BF16 and one packed request per DiT forward. Install MindIE-SD with
-`resolve_vdn_backends` and `vdn_window_attention` in `mindiesd.layers.flash_attn`.
-Without window metadata the backend keeps the original dense execution path.
-
-For an explicit provider, configure the DiT role on the server.
+Use BF16 and one packed request per DiT forward. Configure the full VDN layer as follows.
 
 ```bash
 --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"flash_attn"}}}'
 ```
 
-MindIE-SD selects Flash Attention by default. Set `vdn_npu_provider` to
-`laser` or `eagle_bsa` to request the corresponding operator. MindIE-SD
-validates the request and reports unsupported combinations. Eagle pruning
-requires a positive `vdn_npu_sparsity`; validate quality on your workload.
+MindIE-SD defaults to Flash Attention. Set `vdn_npu_provider` to `laser` to request
+Laser. MindIE-SD rejects unsupported backends and incompatible settings.
 
 ## MindIE-SD execution
 
 On Ascend, the VDN checkpoint uses MindIE-SD for both branches. Install a
-version exposing `VDNAttention` with the `backends` argument and the window
-interfaces above. The SDK selects FLA-NPU by default on Ascend. Install its
+version exposing `mindiesd.layers.flash_attn.vdn_attention`.
+The SDK selects FLA-NPU by default on Ascend. Install its
 matching VDN frontend and device operator. To request Torch for the
 linear branch on a resident model, set
 `--additional-config '{"minimax_h3_vdn_mindiesd":"torch"}'`.
 Missing dependencies and invalid combinations raise an error.
 
-The SDK configuration is shared across DiT blocks. Scheduled candidates
-must keep the selected VDN window and sparsity. The model owns the input
+DiT blocks use the same window settings. Scheduled candidates
+must keep the selected VDN window backend. The model owns the input
 projection, checkpoint names and process groups. Other platforms keep
 their native branch unless the SDK is explicitly selected.
 

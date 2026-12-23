@@ -46,7 +46,7 @@ Use the same FLA-NPU frontend and operator revision on all ranks.
 `minimax_h3_vdn_dynamic_video` defaults to `false`.
 
 Ascend VDN delegates both branches to MindIE-SD by default. Install a
-build that exposes `resolve_vdn_backends` and `VDNAttention` in
+build that exposes `vdn_attention` in
 `mindiesd.layers.flash_attn`. MindIE-SD selects the linear frontend and
 validates window settings. This streaming configuration requires FLA-NPU.
 See the [VDN-H3 backend guide](attention_backends/vdnh3_attn.md#mindie-sd-execution).

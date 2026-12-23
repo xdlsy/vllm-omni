@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MiniMax-H3 VDN delegated to MindIE-SD's ``VDNAttention`` layer."""
+"""MiniMax-H3 VDN delegated to MindIE-SD's ``vdn_attention`` layer."""
 
 import importlib
 import sys
@@ -46,12 +46,14 @@ class Linear(nn.Module):
 
 
 class SDKLayer(nn.Module):
-    """Stand-in for ``mindiesd.layers.flash_attn.VDNAttention``."""
+    """Stand-in for ``mindiesd.layers.flash_attn.vdn_attention``."""
 
     def __init__(
         self,
         config,
-        backends,
+        window_backend,
+        linear_backend,
+        streaming,
         laser_input_scale,
         dynamic_video,
         parallel,
@@ -62,9 +64,13 @@ class SDKLayer(nn.Module):
     ):
         super().__init__()
         heads, dim, hidden = (config[key] for key in ("num_heads", "head_dim", "hidden_size"))
+        if linear_backend == "unknown":
+            raise ValueError("rejected by SD")
         self.options = dict(
             config=config,
-            backends=backends,
+            window_backend=window_backend,
+            linear_backend=linear_backend,
+            streaming=streaming,
             laser_input_scale=laser_input_scale,
             dynamic_video=dynamic_video,
             parallel=parallel,
@@ -106,20 +112,7 @@ VDN, FLASH, VSA = (backend(name) for name in ("VDNH3_ATTN", "FLASH_ATTN", "FASTV
 def sdk(monkeypatch):
     """A fake MindIE-SD, TP1 without sequence parallelism and plain torch vLLM layers."""
     flash_attn = ModuleType("mindiesd.layers.flash_attn")
-    monkeypatch.setattr(flash_attn, "VDNAttention", SDKLayer, raising=False)
-    requests = []
-
-    def resolve_backends(**request):
-        requests.append(request)
-        window = {k: request[k] for k in ("window_backend", "sparsity")}
-        return SimpleNamespace(
-            window_backend=request["window_backend"] or "sdk_window",
-            linear_backend=request["linear_backend"] or "sdk_linear",
-            sparsity=request["sparsity"],
-            matches_window=lambda **other: window == other,
-        )
-
-    flash_attn.resolve_vdn_backends = resolve_backends
+    monkeypatch.setattr(flash_attn, "vdn_attention", SDKLayer, raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
     monkeypatch.setitem(sys.modules, "mindiesd.layers", ModuleType("mindiesd.layers"))
     monkeypatch.setitem(sys.modules, "mindiesd.layers.flash_attn", flash_attn)
@@ -142,7 +135,6 @@ def sdk(monkeypatch):
     monkeypatch.setattr(module, "get_sequence_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module, "get_tp_group", lambda: pytest.fail("TP1 passes no TP group"))
     monkeypatch.setattr(module, "get_sp_group", lambda: pytest.fail("no sequence parallelism"))
-    module.requests = requests
     return module
 
 
@@ -227,22 +219,14 @@ def test_npu_uses_sd_decisions_without_an_explicit_switch(sdk, monkeypatch):
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     assert resolve(None, checkpoint=False) is None
     runtime = resolve(None, dynamic_video=True, **OFFLOAD)
-    (request,) = sdk.requests
-    assert request["is_npu"] and request["streaming"] and request["dynamic_video"]
-    assert request["linear_backend"] is None and request["window_backend"] is None
-    layer = install(runtime)
-    assert layer.options["backends"] is runtime.backends
-    assert install(runtime).options["backends"] is runtime.backends
-    assert len(sdk.requests) == 1
+    options = install(runtime).options
+    assert options["streaming"] and options["dynamic_video"]
+    assert options["linear_backend"] is None and options["window_backend"] == "flash_attn"
 
 
-def test_backend_errors_are_not_silently_downgraded(sdk, monkeypatch):
-    def reject(**kwargs):
-        raise ValueError("rejected by SD")
-
-    monkeypatch.setattr(sdk, "resolve_vdn_backends", reject)
+def test_backend_errors_are_not_silently_downgraded(sdk):
     with pytest.raises(ValueError, match="rejected by SD"):
-        resolve("unknown")
+        install(resolve("unknown"))
 
 
 def test_explicit_sdk_requires_checkpoint():
@@ -262,10 +246,10 @@ def test_fla_npu_accepts_dynamic_video_and_weight_streaming_on_ascend(sdk, monke
 
 
 def test_runtime_maps_the_checkpoint_and_window_options(sdk):
-    spec = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_npu_sparsity=0.5)
+    spec = SimpleNamespace(vdn_npu_provider="laser")
     runtime = resolve("torch", spec=spec)
-    assert runtime.backends.linear_backend == "torch"
-    assert sdk.requests[0]["window_backend"] == "eagle_bsa" and sdk.requests[0]["sparsity"] == 0.5
+    assert runtime.linear_backend == "torch"
+    assert runtime.window_backend == "laser"
     assert runtime.parallel is None and runtime.sp_size == 1 and not runtime.dynamic_video
     assert runtime.config == dict(
         hidden_size=HIDDEN,
@@ -288,7 +272,6 @@ def test_unchanged_schedule_does_not_resolve_again(sdk):
     spec = SimpleNamespace(vdn_npu_provider="laser")
     layer = install(resolve("torch", spec=spec), old_layer(spec))
     assert layer._check_vdn_candidate(SimpleNamespace(backend_cls=VDN, spec=spec)) is None
-    assert len(sdk.requests) == 1
 
 
 def test_installation_requires_the_vdnh3_backend(sdk):
@@ -359,7 +342,7 @@ def test_forward_projects_once_and_returns_the_sdk_tensor(sdk, window):
         assert raw.data_ptr() == want.data_ptr() and raw.shape == want.shape
     assert layout == {"used": ROWS, "text_len": 3, "video_start": 8, "grid": (2, 2, 4)}
     assert layer.options["laser_input_scale"] == blocks.MINIMAX_H3_LASER_INPUT_SCALE
-    assert layer.options["backends"].window_backend == "sdk_window"
+    assert layer.options["window_backend"] == "flash_attn"
 
 
 def test_forward_reads_the_replaced_projections(sdk, window):
@@ -408,12 +391,12 @@ def test_forward_rejects_another_scheduled_window(sdk, window):
 @pytest.mark.parametrize(
     "scheduled",
     [
-        SimpleNamespace(vdn_npu_provider="laser"),
-        SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_npu_sparsity=0.7),
+        SimpleNamespace(vdn_npu_provider="flash_attn"),
+        SimpleNamespace(vdn_npu_provider="auto"),
     ],
 )
 def test_schedule_check_rejects_another_window_at_startup(sdk, scheduled):
-    configured = SimpleNamespace(vdn_npu_provider="eagle_bsa", vdn_npu_sparsity=0.5)
+    configured = SimpleNamespace(vdn_npu_provider="laser")
     layer = install(resolve("torch", spec=configured), old_layer(spec=configured))
     check = layer.attention._schedule_candidate_checks[-1]
     assert check(SimpleNamespace(backend_cls=VDN, spec=configured)) is None

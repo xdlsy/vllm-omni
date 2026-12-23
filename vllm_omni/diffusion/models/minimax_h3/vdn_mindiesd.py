@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""MiniMax-H3 VDN attention computed by MindIE-SD's ``VDNAttention``.
+"""MiniMax-H3 VDN attention computed by MindIE-SD's ``vdn_attention``.
 
 Omni keeps the input projection, weight loading and scheduling. The SDK resolves
 both branches at startup and returns one [L, hidden] tensor on each forward.
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
-from mindiesd.layers.flash_attn import VDNAttention, resolve_vdn_backends
+from mindiesd.layers.flash_attn import vdn_attention
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
@@ -24,16 +24,15 @@ from .minimax_h3_blocks import MINIMAX_H3_LASER_INPUT_SCALE, MiniMaxH3Attention,
 from .vdnh3 import VDNConfig, _column, _replicated
 
 if TYPE_CHECKING:
-    from mindiesd.layers.flash_attn import VDNBackends
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
     from vllm_omni.diffusion.attention.layer import ScheduleCandidate
 
 
-def _window_request(spec: Any) -> dict[str, Any]:
-    sparsity = getattr(spec, "vdn_npu_sparsity", None)
-    return dict(window_backend=getattr(spec, "vdn_npu_provider", None), sparsity=0.0 if sparsity is None else sparsity)
+def _window_request(spec: Any) -> str:
+    provider = getattr(spec, "vdn_npu_provider", None)
+    return "flash_attn" if provider in (None, "auto") else provider
 
 
 def sdk_config(config: VDNConfig, arch: Any) -> dict[str, Any]:
@@ -96,7 +95,9 @@ class MindIEVDN:
     """Startup options every DiT layer shares when it delegates VDN to MindIE-SD."""
 
     config: dict[str, Any]
-    backends: VDNBackends
+    window_backend: str
+    linear_backend: str | None
+    streaming: bool
     dynamic_video: bool
     parallel: dict[str, Any] | None
     sp_size: int
@@ -110,30 +111,21 @@ class MindIEVDN:
         linear_backend: str | None,
         spec: Any,
         dynamic_video: bool,
-        is_npu: bool,
         streaming: bool,
     ) -> MindIEVDN:
         sp_size = get_sequence_parallel_world_size()
-        backends = resolve_vdn_backends(
-            **_window_request(spec),
-            linear_backend=linear_backend,
-            head_dim=arch.attention_head_dim,
-            laser_input_scale=MINIMAX_H3_LASER_INPUT_SCALE,
-            is_npu=is_npu,
-            dynamic_video=dynamic_video,
-            sp_size=sp_size,
-            streaming=streaming,
-        )
         return cls(
             config=sdk_config(config, arch),
-            backends=backends,
+            window_backend=_window_request(spec),
+            linear_backend=linear_backend,
+            streaming=streaming,
             dynamic_video=dynamic_video,
             parallel=_sdk_parallel(sp_size),
             sp_size=sp_size,
         )
 
 
-class OmniVDNAttention(VDNAttention):
+class OmniVDNAttention(vdn_attention):
     """A DiT block's attention whose complete VDN hybrid runs in MindIE-SD.
 
     It replaces ``blocks.i.attn`` and keeps that layer's ``qkv_proj``, ``q_norm``, ``k_norm``,
@@ -151,7 +143,9 @@ class OmniVDNAttention(VDNAttention):
             raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {old._prefix} resolved {backend}")
         super().__init__(
             config=runtime.config,
-            backends=runtime.backends,
+            window_backend=runtime.window_backend,
+            linear_backend=runtime.linear_backend,
+            streaming=runtime.streaming,
             laser_input_scale=MINIMAX_H3_LASER_INPUT_SCALE,
             dynamic_video=runtime.dynamic_video,
             parallel=runtime.parallel,
@@ -165,7 +159,7 @@ class OmniVDNAttention(VDNAttention):
         self._prefix = old._prefix
         self.local_heads = old.num_heads
         self.head_dim = old.head_dim
-        self._vdn_backends = runtime.backends
+        self._vdn_window = runtime.window_backend
         self.sp_size = runtime.sp_size
         if self.sp_size > 1:
             attention.skip_sequence_parallel = True
@@ -173,11 +167,14 @@ class OmniVDNAttention(VDNAttention):
         checks[checks.index(old._vsa_candidate_needs_gate)] = self._vsa_candidate_needs_gate
         attention.add_schedule_candidate_check(self._check_vdn_candidate)
 
+    def _matches_window(self, spec: Any) -> bool:
+        return self._vdn_window == _window_request(spec)
+
     def _check_vdn_candidate(self, record: ScheduleCandidate) -> str | None:
         reason = _vdn_requires_vdnh3_candidate(record)
         if reason is not None:
             return reason
-        if not self._vdn_backends.matches_window(**_window_request(record.spec)):
+        if not self._matches_window(record.spec):
             return f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window"
         return None
 
@@ -210,7 +207,7 @@ class OmniVDNAttention(VDNAttention):
         if (
             backend is None
             or backend.get_name() != "VDNH3_ATTN"
-            or not self._vdn_backends.matches_window(**_window_request(spec))
+            or not self._matches_window(spec)
         ):
             raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
         qkv = self.qkv_proj(x)

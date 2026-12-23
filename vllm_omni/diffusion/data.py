@@ -2811,14 +2811,11 @@ class AttentionSpec:
     sla: SLASpec | None = None
     skip_calibration: dict | None = field(default=None, repr=False)
     vdn_npu_provider: str | None = None
-    vdn_npu_sparsity: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
             raise TypeError(f"Expected str for AttentionSpec.backend, got {type(self.backend)!r}")
-        if self.backend.upper() != "VDNH3_ATTN" and (
-            self.vdn_npu_provider is not None or self.vdn_npu_sparsity is not None
-        ):
+        if self.backend.upper() != "VDNH3_ATTN" and self.vdn_npu_provider is not None:
             raise ValueError("VDN window options require VDNH3_ATTN")
         self.skip_softmax = self._coerce(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
@@ -2904,8 +2901,6 @@ class AttentionSpec:
             kw["sla"] = asdict(self.sla)
         if self.vdn_npu_provider is not None:
             kw["vdn_npu_provider"] = self.vdn_npu_provider
-        if self.vdn_npu_sparsity is not None:
-            kw["vdn_npu_sparsity"] = self.vdn_npu_sparsity
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -3148,7 +3143,6 @@ class AttentionConfig:
             "block_sparse",
             "sla",
             "vdn_npu_provider",
-            "vdn_npu_sparsity",
             "name",
             "config",
         }
