@@ -1714,16 +1714,13 @@ class MiniMaxH3Pipeline(
             if self._ascend_vdn_offload is not None:
                 from .vdn_offload import install_ascend_vdn_offload
 
-                offload = self._ascend_vdn_offload
                 with torch.device("cpu"):
                     names, self._file_backed_dit = install_ascend_vdn_offload(
                         self.transformer,
                         self._vdn,
                         self.device,
                         model_path / transformer_component,
-                        fused_weights_dir=offload.fused_weights_dir,
-                        w8a8_weights_dir=offload.w8a8_weights_dir,
-                        num_slots=offload.num_slots,
+                        self._ascend_vdn_offload,
                     )
                 self._file_backed_weight_names = {f"transformer.{name}" for name in names}
                 self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]

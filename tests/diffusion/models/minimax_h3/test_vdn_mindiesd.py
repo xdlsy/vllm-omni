@@ -13,7 +13,6 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
@@ -30,21 +29,19 @@ OFFLOAD = {
 BRANCH = "vdn.linear_attention."
 
 
-class Linear(nn.Module):
+class Linear(nn.Linear):
     """One rank of a vLLM linear: built with a prefix and returning ``(output, bias)``."""
 
     built: dict = {}
 
     def __init__(self, in_features, out_features, *, bias=False, prefix="", **options):
-        super().__init__()
+        super().__init__(in_features, out_features, bias=bias, dtype=torch.bfloat16)
         self.prefix = prefix
         self.options = options
-        self.weight = nn.Parameter(torch.zeros(out_features, in_features, dtype=torch.bfloat16))
-        self.bias = nn.Parameter(torch.zeros(out_features, dtype=torch.bfloat16)) if bias else None
         Linear.built[prefix] = self
 
     def forward(self, x):
-        return F.linear(x, self.weight, self.bias), None
+        return super().forward(x), None
 
 
 class Options(dict):
@@ -56,33 +53,15 @@ class Options(dict):
 class SDKLayer(nn.Module):
     """Stand-in for ``mindiesd.layers.flash_attn.vdn_attention``."""
 
-    def __init__(
-        self,
-        config,
-        window_backend,
-        linear_backend,
-        streaming,
-        laser_input_scale,
-        parallel,
-        layer_factory,
-        q_norm,
-        k_norm,
-        out_proj,
-    ):
+    def __init__(self, config, layer_factory, q_norm, k_norm, out_proj, **options):
         super().__init__()
         heads, dim, hidden = (config[key] for key in ("num_heads", "head_dim", "hidden_size"))
         self.local_heads, self.head_dim = heads, dim
+        parallel = options["parallel"]
         self.sp_size = 8 if parallel and parallel["ulysses_group"] else 1
-        if linear_backend == "unknown":
+        if options["linear_backend"] == "unknown":
             raise ValueError("rejected by SD")
-        self.options = Options(
-            config=config,
-            window_backend=window_backend,
-            linear_backend=linear_backend,
-            streaming=streaming,
-            laser_input_scale=laser_input_scale,
-            parallel=parallel,
-        )
+        self.options = Options(config=config, **options)
         self.calls = []
         self.q_norm, self.k_norm, self.out_proj = q_norm, k_norm, out_proj
         self.softmax_gate = nn.Module()
@@ -124,12 +103,9 @@ def sdk(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
     monkeypatch.setitem(sys.modules, "mindiesd.layers", ModuleType("mindiesd.layers"))
     monkeypatch.setitem(sys.modules, "mindiesd.layers.flash_attn", flash_attn)
-    monkeypatch.setitem(sys.modules, ADAPTER, sys.modules.get(ADAPTER))
-    sys.modules.pop(ADAPTER, None)
     parent = importlib.import_module(ADAPTER.rpartition(".")[0])
-    monkeypatch.setattr(parent, "vdn_mindiesd", getattr(parent, "vdn_mindiesd", None), raising=False)
-    if "vdn_mindiesd" not in vars(parent) or vars(parent)["vdn_mindiesd"] is None:
-        del parent.vdn_mindiesd
+    monkeypatch.delitem(sys.modules, ADAPTER, raising=False)
+    monkeypatch.delattr(parent, "vdn_mindiesd", raising=False)
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(vdnh3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(vdnh3, "_column", Linear)
@@ -137,13 +113,14 @@ def sdk(monkeypatch):
     monkeypatch.setattr(vdnh3, "RowParallelLinear", Linear)
     Linear.built.clear()
     module = importlib.import_module(ADAPTER)
-    for name in ("_column", "_replicated", "RowParallelLinear"):
-        monkeypatch.setattr(module, name, getattr(vdnh3, name))
+    monkeypatch.setattr(module, "RowParallelLinear", Linear)
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module, "get_sequence_parallel_world_size", lambda: 1)
     monkeypatch.setattr(module, "get_tp_group", lambda: pytest.fail("TP1 passes no TP group"))
     monkeypatch.setattr(module, "get_sp_group", lambda: pytest.fail("no sequence parallelism"))
-    return module
+    yield module
+    sys.modules.pop(ADAPTER, None)
+    del parent.vdn_mindiesd
 
 
 def resolve(linear, checkpoint=True, *, spec=None, **additional):
@@ -183,7 +160,7 @@ def install(runtime, spec=None, *, backend=VDN):
 
     with (
         patch.object(sdk, "build_attention", attention),
-        patch.object(sdk, "QKVParallelLinear", qkv),
+        patch.object(blocks, "QKVParallelLinear", qkv),
         patch.object(blocks, "MiniMaxH3MLP", return_value=nn.Identity()),
         patch.object(blocks, "MiniMaxH3AdalnProj", return_value=nn.Identity()),
         patch.object(blocks.MiniMaxH3Attention, "__init__", side_effect=AssertionError("native layer constructed")),
@@ -196,16 +173,13 @@ def install(runtime, spec=None, *, backend=VDN):
 
 
 def packed(window, **overrides):
-    return (
-        dict(
-            rope_table=torch.zeros(ROWS, 6, dtype=torch.bfloat16),
-            cu_seqlens=torch.tensor([0, ROWS]),
-            max_seqlen=window.used,
-            packed_total=ROWS,
-            vdn_window=window,
-        )
-        | overrides
-    )
+    return dict(
+        rope_table=torch.zeros(ROWS, 6, dtype=torch.bfloat16),
+        cu_seqlens=torch.tensor([0, ROWS]),
+        max_seqlen=window.used,
+        packed_total=ROWS,
+        vdn_window=window,
+    ) | overrides
 
 
 @pytest.fixture
@@ -366,14 +340,17 @@ def test_schedule_check_rejects_another_window_at_startup(sdk, provider):
     assert any("configured VDNH3_ATTN window" in (check(candidate) or "") for check in checks)
 
 
-def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch):
+@pytest.mark.parametrize("provider", [None, "laser"])
+def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch, provider):
     group = object()
     monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 8)
     monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=group))
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
-    runtime = resolve("fla_npu")
+    spec = SimpleNamespace(vdn_npu_provider=provider)
+    runtime = resolve("fla_npu", spec=spec, **OFFLOAD)
     assert runtime["parallel"] == {"tp_group": None, "ulysses_group": group}
-    layer = install(runtime)
+    layer = install(runtime, spec)
+    assert layer.options["window_backend"] == provider
     assert layer.attention.skip_sequence_parallel
     x = torch.zeros(ROWS // 8, HIDDEN, dtype=torch.bfloat16)
     assert layer(x, **packed(window)) is layer.sentinel

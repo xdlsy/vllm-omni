@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 import torch
 from mindiesd.layers.flash_attn import vdn_attention
 from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 
 from vllm_omni.diffusion.attention.layer import build_attention
@@ -125,17 +125,7 @@ class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
             out_proj=factory("row", heads * dim, arch.hidden_size, bias=False, name="out_proj"),
         )
         self._prefix = prefix
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size=arch.hidden_size,
-            head_size=dim,
-            total_num_heads=heads,
-            total_num_kv_heads=heads,
-            bias=False,
-            params_dtype=torch.bfloat16,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-            return_bias=True,
-        )
+        self.qkv_proj = self._build_qkv(arch, quant_config, prefix)
         self.attention = build_attention(
             operation=operation,
             num_heads=self.local_heads,
@@ -187,14 +177,14 @@ class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
         reference_isolation: Any = None,
         **unused: Any,
     ) -> torch.Tensor:
-        total = packed_total if packed_total is not None else x.shape[0] * self.sp_size
+        total = x.shape[0] * self.sp_size
         if (
             vdn_window is None
             or num_requests != 1
             or reference_kv_state is not None
             or reference_kv_compact
             or reference_isolation is not None
-            or total != x.shape[0] * self.sp_size
+            or packed_total not in (None, total)
             or not 0 < vdn_window.used == max_seqlen <= total
         ):
             raise ValueError(f"{self._prefix} needs one complete VDN window without reference KV shortcuts")
@@ -203,7 +193,7 @@ class OmniVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
             raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
         qkv = self.qkv_proj(x)
         qkv = qkv[0] if isinstance(qkv, tuple) else qkv
-        q, k, v = qkv.unflatten(-1, (-1, self.head_dim)).split([self.local_heads] * 3, dim=1)
+        q, k, v = qkv.unflatten(-1, (3, self.local_heads, self.head_dim)).unbind(1)
         return super().forward(
             hidden_states=x,
             q=q,

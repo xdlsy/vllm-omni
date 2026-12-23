@@ -242,6 +242,12 @@ def test_vdn_checkpoint_detection(tmp_path):
         VDNCheckpoint.from_path(tmp_path / "undistilled", head_dim=4)
 
 
+@pytest.fixture
+def vdn_checkpoint(tmp_path):
+    _write_artifact(tmp_path)
+    return VDNCheckpoint.from_path(tmp_path, head_dim=4)
+
+
 def _serving_config(task_type, **overrides):
     options = dict(task_type=task_type, diffusion_attention_backend="VDNH3_ATTN", parallel_config=SimpleNamespace())
     return SimpleNamespace(**(options | overrides))
@@ -251,9 +257,8 @@ def _serving_config(task_type, **overrides):
     ("partition", "allowed", "rejected"),
     [("fl2va", ("t2va", "fl2va"), "ref2va"), ("ref2va", ("ref2va",), "fl2va")],
 )
-def test_vdn_binds_requests_to_loaded_partition(tmp_path, partition, allowed, rejected):
-    _write_artifact(tmp_path)
-    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+def test_vdn_binds_requests_to_loaded_partition(vdn_checkpoint, partition, allowed, rejected):
+    ckpt = vdn_checkpoint
     ckpt.check_serving_contract(partition=partition, od_config=_serving_config(partition))
     sampling = OmniDiffusionSamplingParams(num_inference_steps=8)
     for task in allowed:
@@ -277,9 +282,8 @@ def test_vdn_binds_requests_to_loaded_partition(tmp_path, partition, allowed, re
         ("ref2va", "ref2va", {"parallel_config": SimpleNamespace(allgather_degree=2)}, "sequence parallelism"),
     ],
 )
-def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides, error):
-    _write_artifact(tmp_path)
-    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+def test_vdn_ref2va_validates_startup(vdn_checkpoint, partition, task_type, overrides, error):
+    ckpt = vdn_checkpoint
     with pytest.raises(ValueError, match=error):
         ckpt.check_serving_contract(partition=partition, od_config=_serving_config(task_type, **overrides))
 
@@ -303,28 +307,29 @@ def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides,
         ({"streaming_output": True}, "full-request execution"),
     ],
 )
-def test_vdn_streaming_contract(tmp_path, monkeypatch, settings, error):
-    _write_artifact(tmp_path)
-    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+def test_vdn_streaming_contract(vdn_checkpoint, tmp_path, monkeypatch, settings, error):
     options = settings.copy()
     npu = options.pop("npu", True)
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: npu)
     partition = options.pop("partition", "ref2va")
-    config = _serving_config(
-        partition,
-        parallel_config=SimpleNamespace(**({"ulysses_degree": 8} | options.pop("parallel", {}))),
+    topology = {"ulysses_degree": 8} | options.pop("parallel", {})
+    config = OmniDiffusionConfig(
+        task_type=partition,
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="VDNH3_ATTN")),
         additional_config={
-            "minimax_h3_ascend_vdn_offload": dict(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path),
+            "minimax_h3_ascend_vdn_offload": dict(fused_weights_dir=str(tmp_path), w8a8_weights_dir=str(tmp_path)),
             **options.pop("additional", {}),
         },
         enforce_eager=True,
         **options,
     )
+    for key, value in topology.items():
+        setattr(config.parallel_config, key, value)
     if error is None:
-        assert ckpt.check_serving_contract(partition=partition, od_config=config).num_slots == 3
+        assert vdn_checkpoint.check_serving_contract(partition=partition, od_config=config).num_slots == 3
     else:
         with pytest.raises(ValueError, match=error):
-            ckpt.check_serving_contract(partition=partition, od_config=config)
+            vdn_checkpoint.check_serving_contract(partition=partition, od_config=config)
 
 
 def test_vdn_uses_only_target_video_from_mixed_native_packing():

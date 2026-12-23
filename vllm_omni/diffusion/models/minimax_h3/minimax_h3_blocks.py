@@ -142,7 +142,21 @@ def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate) -> str | None:
 
 
 class MiniMaxH3AttentionBase(nn.Module):
-    """Common type for native and SDK attention layers in the H3 module tree."""
+    """Shared input projection for native and SDK attention layers."""
+
+    @staticmethod
+    def _build_qkv(arch: MiniMaxH3DiTArchConfig, quant_config: QuantizationConfig | None, prefix: str):
+        return QKVParallelLinear(
+            hidden_size=arch.hidden_size,
+            head_size=arch.attention_head_dim,
+            total_num_heads=arch.num_attention_heads,
+            total_num_kv_heads=arch.num_attention_heads,
+            bias=False,
+            params_dtype=_BF16_DTYPE,
+            quant_config=quant_config,
+            prefix=f"{prefix}.qkv_proj",
+            return_bias=True,
+        )
 
 
 @dataclass
@@ -229,17 +243,7 @@ class MiniMaxH3Attention(MiniMaxH3AttentionBase):
         self.head_dim = arch.attention_head_dim
         inner_dim = self.total_num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size=arch.hidden_size,
-            head_size=self.head_dim,
-            total_num_heads=self.total_num_heads,
-            total_num_kv_heads=self.total_num_heads,
-            bias=False,
-            params_dtype=_BF16_DTYPE,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-            return_bias=True,
-        )
+        self.qkv_proj = self._build_qkv(arch, quant_config, prefix)
         self.num_heads = self.qkv_proj.num_heads
         self.num_kv_heads = self.qkv_proj.num_kv_heads
         self.rot_dim = 6 * arch.rope_inv_freq_len

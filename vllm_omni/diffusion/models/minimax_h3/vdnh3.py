@@ -274,12 +274,15 @@ class VDNCheckpoint:
             yield name, self._fuse(name, weight)
         with safe_open(self._branch_file, framework="pt", device="cpu") as f:
             for name in f.keys():
-                match = _BRANCH_KEY.match(name)
-                if match is None:
-                    raise ValueError(f"{self._branch_file}: unexpected tensor {name}")
-                native = f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"
+                native = self.branch_name(name)
                 self._branch_names.add(native)
                 yield native, f.get_tensor(name)
+
+    def branch_name(self, name: str) -> str:
+        match = _BRANCH_KEY.fullmatch(name)
+        if match is None:
+            raise ValueError(f"{self._branch_file}: unexpected tensor {name}")
+        return f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"
 
     def validate(self, loaded: set[str], expected_branch: set[str]) -> None:
         """Every LoRA met its parameter and every branch tensor has a home."""
@@ -333,7 +336,7 @@ class VDNCheckpoint:
                 dit_offloaded=dit_offloaded,
             )
         elif any(
-            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
+            getattr(parallel, key, 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
         ):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
 
@@ -341,9 +344,7 @@ class VDNCheckpoint:
             raise ValueError(
                 "VDN-H3 is fused while the weights stream in; use rank-local DLO or a non-distributed offload mode"
             )
-        if resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and resolved_offload.offloads(
-            DIT_COMPONENT
-        ):
+        if resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and dit_offloaded:
             if resolved_offload.uses_allgather(DIT_COMPONENT):
                 raise ValueError(
                     "VDN-H3 supports only rank-local DLO; set --dlo-no-use-allgather or "

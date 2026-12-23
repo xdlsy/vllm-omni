@@ -4,16 +4,14 @@
 
 from __future__ import annotations
 
-import math
 import os
 import time
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
-from io import FileIO
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -22,16 +20,16 @@ from torch import nn
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 
 from .file_backed_offload import FileBackedBlockOffloader
-from .offload_manifest import CHECKPOINT_DTYPES, make_tensor_entry, read_weight_shard, read_weight_sources
+from .offload_manifest import make_tensor_entry, read_weight_shard, read_weight_sources
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
     from .minimax_h3_transformer import MiniMaxH3DiTModel
     from .npu.vdn_quantization import AscendW8A8Projection
     from .vdnh3 import VDNCheckpoint
 
 _OFFLOAD_HOOK = "minimax_h3_vdn_offload"
-
-
 VDN_OFFLOAD = "minimax_h3_ascend_vdn_offload"
 
 
@@ -55,61 +53,31 @@ class AscendVDNOffloadConfig(BaseModel):
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "AscendVDNOffloadConfig | None":
         return cls.model_validate(config[VDN_OFFLOAD]) if config and VDN_OFFLOAD in config else None
 
-    def check_execution(self, config: Any, *, native_ref2va: bool, dit_offloaded: bool) -> None:
+    def check_execution(self, config: OmniDiffusionConfig, *, native_ref2va: bool, dit_offloaded: bool) -> None:
         parallel = config.parallel_config
-        if (
-            not native_ref2va
-            or getattr(parallel, "ulysses_degree", 1) != 8
-            or getattr(parallel, "tensor_parallel_size", 1) != 1
-            or getattr(parallel, "ring_degree", 1) != 1
-            or getattr(parallel, "allgather_degree", 1) != 1
-        ):
+        degrees = (parallel.ulysses_degree, parallel.ring_degree, parallel.allgather_degree)
+        if not native_ref2va or parallel.tensor_parallel_size != 1 or degrees != (8, 1, 1):
             raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
         if (
-            getattr(parallel, "ulysses_mode", "strict") != "strict"
-            or getattr(parallel, "ulysses_a2a_backend", "auto") == "copy_engine"
-            or getattr(parallel, "ulysses_overlap_chunks", 0)
+            parallel.ulysses_mode != "strict"
+            or parallel.ulysses_a2a_backend == "copy_engine"
+            or parallel.ulysses_overlap_chunks
         ):
             raise ValueError("Ascend VDN weight streaming requires strict Ulysses with unchunked HCCL all-to-all")
-        if (
-            not getattr(config, "enforce_eager", False)
-            or getattr(config, "step_execution", False)
-            or getattr(config, "streaming_output", False)
-        ):
+        if not config.enforce_eager or config.step_execution or config.streaming_output:
             raise ValueError("Ascend VDN weight streaming requires eager, non-streaming full-request execution")
         if (
             dit_offloaded
             or config.additional_config.get("minimax_h3_file_backed_offload")
-            or getattr(parallel, "use_hsdp", False)
-            or getattr(config, "host_weight_runtime_mode", "disabled") != "disabled"
-            or getattr(config, "weight_transfer_config", None) is not None
-            or getattr(config, "weight_sharing", None) is not None
+            or parallel.use_hsdp
+            or config.host_weight_runtime_mode != "disabled"
+            or config.weight_transfer_config is not None
+            or config.weight_sharing is not None
         ):
             raise ValueError("Ascend VDN weight streaming cannot be combined with another DiT weight owner")
 
 
 _DEVICE_SLOT_ALIGNMENT = 512
-
-
-def _indexed_sources(root: Path) -> tuple[dict[str, dict], list[dict]]:
-    root = root.resolve()
-    sources, shards = read_weight_sources(root)
-    for entry in (*sources.values(), *shards):
-        entry["shard"] = str(root / entry["shard"])
-    return sources, shards
-
-
-def _branch_sources(path: Path) -> tuple[dict[str, dict], dict]:
-    from .vdnh3 import _BRANCH_KEY
-
-    entries, shard = read_weight_shard(path.resolve())
-    sources = {}
-    for name, info in entries.items():
-        match = _BRANCH_KEY.fullmatch(name)
-        if match is None:
-            raise ValueError(f"Unexpected VDN branch weight: {name}")
-        sources[f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"] = info
-    return sources, shard
 
 
 def _read_host_buffer(tensor: torch.Tensor, source: dict) -> torch.Tensor:
@@ -121,27 +89,30 @@ def _read_host_buffer(tensor: torch.Tensor, source: dict) -> torch.Tensor:
     return torch.frombuffer(data, dtype=tensor.dtype).view(tensor.shape)
 
 
+def _check_keys(label, sources, expected):
+    if sources.keys() != expected:
+        missing = sorted(expected - sources.keys())[:5]
+        extra = sorted(sources.keys() - expected)[:5]
+        raise ValueError(f"{label} overlay mismatch: {missing=}, {extra=}")
+
+
 def build_weight_manifest(
     model: MiniMaxH3DiTModel,
     checkpoint: VDNCheckpoint,
     base_transformer: Path,
-    fused_weights_dir: Path,
-    w8a8_weights_dir: Path,
+    config: AscendVDNOffloadConfig,
     projections: dict[str, AscendW8A8Projection],
 ) -> tuple[dict, dict[str, torch.Tensor]]:
     """Validate checkpoint coverage before replacing any DiT weights."""
-    base, base_shards = _indexed_sources(base_transformer)
-    fused, fused_shards = _indexed_sources(fused_weights_dir)
+    base, base_shards = read_weight_sources(base_transformer, absolute=True)
+    fused, fused_shards = read_weight_sources(config.fused_weights_dir, absolute=True)
     branch_file, targets = checkpoint.overlay_sources
-    branch, branch_shard = _branch_sources(branch_file)
-    quantized, quantized_shards = _indexed_sources(w8a8_weights_dir)
+    entries, branch_shard = read_weight_shard(branch_file.resolve())
+    branch = {checkpoint.branch_name(name): entry for name, entry in entries.items()}
+    quantized, quantized_shards = read_weight_sources(config.w8a8_weights_dir, absolute=True)
 
-    if targets != fused.keys():
-        missing = sorted(targets - fused.keys())
-        unexpected = sorted(fused.keys() - targets)
-        raise ValueError(f"Fused VDN overlay does not match adapter targets: {missing[:5]=}, {unexpected[:5]=}")
-    if branch.keys() != model.vdn_parameter_names():
-        raise ValueError("VDN linear-branch weights do not match the DiT")
+    _check_keys("Fused VDN", fused, targets)
+    _check_keys("VDN branch", branch, model.vdn_parameter_names())
 
     parameters = dict(model.named_parameters())
     buffers = dict(model.named_buffers())
@@ -149,10 +120,7 @@ def build_weight_manifest(
     for name, projection in projections.items():
         del parameters[f"{name}.weight"]
         quantized_buffers.update({f"{name}.{key}": value for key, value in projection.named_buffers()})
-    if quantized.keys() != quantized_buffers.keys():
-        missing = sorted(quantized_buffers.keys() - quantized.keys())
-        unexpected = sorted(quantized.keys() - quantized_buffers.keys())
-        raise ValueError(f"W8A8 overlay does not match DiT projections: {missing[:5]=}, {unexpected[:5]=}")
+    _check_keys("W8A8", quantized, quantized_buffers.keys())
     buffers.update(quantized_buffers)
 
     sources = base | fused | branch | quantized
@@ -239,15 +207,9 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             return
 
         adaln_spans, other_spans = [], []
-        for entry in block["parameters"]:
-            spans = adaln_spans if entry["runtime_name"].endswith(".adaln_proj.linear.weight") else other_spans
-            row_bytes = math.prod(entry["shape"][1:]) * CHECKPOINT_DTYPES[entry["dtype"]].itemsize
-            for source in entry["sources"]:
-                shard = source["shard"]
-                if shard not in self.handles:
-                    self.handles[shard] = FileIO(self.root / shard, "rb")
-                start = entry["buffer_offset"] + source["concat_offset"] * row_bytes
-                spans.append((self.handles[shard].fileno(), source, start))
+        for name, source, start in self._spans(block):
+            spans = adaln_spans if name.endswith(".adaln_proj.linear.weight") else other_spans
+            spans.append((self._handle(source["shard"]).fileno(), source, start))
 
         if not adaln_spans or not other_spans:
             super()._stage_block(block, staging)
@@ -310,10 +272,7 @@ def install_ascend_vdn_offload(
     checkpoint: VDNCheckpoint,
     device: torch.device,
     base_transformer: Path,
-    *,
-    fused_weights_dir: Path,
-    w8a8_weights_dir: Path,
-    num_slots: int,
+    config: AscendVDNOffloadConfig,
 ) -> tuple[set[str], FileBackedBlockOffloader]:
     """Validate the three checkpoints before making the DiT responsible for streaming."""
     if device.type != "npu":
@@ -321,21 +280,19 @@ def install_ascend_vdn_offload(
 
     from .npu.vdn_quantization import W8A8_PROJECTIONS, AscendW8A8Projection
 
-    projections = {}
-    for index, block in enumerate(model.blocks):
-        for path in W8A8_PROJECTIONS:
-            name = f"blocks.{index}.{path}"
-            projections[name] = AscendW8A8Projection(block.get_submodule(path))
+    projections = {
+        f"blocks.{index}.{path}": AscendW8A8Projection(block.get_submodule(path))
+        for index, block in enumerate(model.blocks)
+        for path in W8A8_PROJECTIONS
+    }
 
-    manifest, host_buffers = build_weight_manifest(
-        model, checkpoint, base_transformer, fused_weights_dir, w8a8_weights_dir, projections
-    )
+    manifest, host_buffers = build_weight_manifest(model, checkpoint, base_transformer, config, projections)
     for name, projection in projections.items():
         model.set_submodule(name, projection)
     for name, value in host_buffers.items():
         parent, _, local_name = name.rpartition(".")
         setattr(model.get_submodule(parent), local_name, value)
-    offload = VDNBlockOffloader(model, manifest, device, num_slots=num_slots)
+    offload = VDNBlockOffloader(model, manifest, device, num_slots=config.num_slots)
     _mark_loaded_linear_methods(model, offload)
     model.post_load_weights()
     attach_offload(model, offload)
