@@ -253,11 +253,11 @@ class VDNAttentionImpl(FlashAttentionImpl):
             **extra_impl_args,
         )
         self._vdn_npu_provider = provider
+        self._vdn_npu_sparsity = float(sparsity or 0.0)
         if provider in ("laser", "eagle_bsa"):
             from vllm_omni.diffusion.attention.backends.vdnh3_npu import prepare_vdn_npu_provider
 
-            prepare_vdn_npu_provider(provider)
-        self._vdn_npu_sparsity = float(sparsity or 0.0)
+            prepare_vdn_npu_provider(provider, head_size, self._vdn_npu_sparsity)
         self._sdpa_fallback = SDPAImpl(
             num_heads=num_heads,
             head_size=head_size,

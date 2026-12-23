@@ -78,6 +78,20 @@ def window_options(spec: Any, legacy_dense: str | None = None) -> WindowOptions:
     )
 
 
+def _sdk_window_kwargs(window: WindowOptions, legacy_dense: str | None) -> dict[str, str]:
+    """Translate explicit layout options without silently downgrading a paged request."""
+    caps = getattr(VDNAttention, "window_capabilities", ())
+    window_kwargs = {}
+    if window.kv_layout == "paged" and "paged_adapter" not in caps:
+        raise ValueError("Paged VDN requires a MindIE-SD build with the paged window adapter")
+    if window.provider == "eagle_bsa":
+        if "explicit_layout" in caps:
+            window_kwargs = dict(kv_layout=window.kv_layout, dense_backend=window.dense_backend)
+        elif legacy_dense is not None or window.kv_layout == "paged":
+            raise ValueError("MindIE-SD cannot guarantee the requested explicit VDN layout")
+    return window_kwargs
+
+
 def sdk_config(config: VDNConfig, arch: Any) -> dict[str, Any]:
     """The checkpoint's window and recurrence options over the DiT dimensions."""
     return dict(
@@ -241,15 +255,7 @@ class OmniVDNAttention(VDNAttention):
         if backend != "VDNH3_ATTN":
             raise ValueError(f"VDN-H3 attention needs the VDNH3_ATTN backend, but {old._prefix} resolved {backend}")
         window = runtime.window
-        caps = getattr(VDNAttention, "window_capabilities", ())
-        window_kwargs = {}
-        if window.kv_layout == "paged" and "paged_adapter" not in caps:
-            raise ValueError("Paged VDN requires a MindIE-SD build with the paged window adapter")
-        if window.provider == "eagle_bsa":
-            if "explicit_layout" in caps:
-                window_kwargs = dict(kv_layout=window.kv_layout, dense_backend=window.dense_backend)
-            elif runtime.legacy_dense is not None or window.kv_layout == "paged":
-                raise ValueError("MindIE-SD cannot guarantee the requested explicit VDN layout")
+        window_kwargs = _sdk_window_kwargs(window, runtime.legacy_dense)
         super().__init__(
             config=runtime.config,
             window_backend=window.provider,

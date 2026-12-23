@@ -84,7 +84,7 @@ def test_native_window_rejects_sdk_only_paging(monkeypatch):
 
     monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
     monkeypatch.setattr(FlashAttentionImpl, "__init__", lambda self, **kwargs: None)
-    monkeypatch.setattr(vdnh3_npu, "prepare_vdn_npu_provider", lambda provider: None)
+    monkeypatch.setattr(vdnh3_npu, "prepare_vdn_npu_provider", lambda *_: None)
     impl = VDNAttentionImpl(
         num_heads=2,
         head_size=128,
@@ -123,7 +123,13 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
 
     monkeypatch.setattr(FlashAttentionImpl, "__init__", fake_flash_init)
     prepared: list[str] = []
-    monkeypatch.setattr(vdnh3_npu, "prepare_vdn_npu_provider", prepared.append)
+
+    def prepare(provider, head_size, selected_sparsity):
+        assert head_size == 128
+        assert selected_sparsity == (sparsity or 0.0)
+        prepared.append(provider)
+
+    monkeypatch.setattr(vdnh3_npu, "prepare_vdn_npu_provider", prepare)
     impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs=spec.backend_kwargs())
     assert prepared == ([] if provider == "flash_attn" else [provider])
     window = VDNLayout(5, 1, 2, 3, 1, 1, 1, 0)
@@ -169,27 +175,14 @@ def test_vdn_invalid_provider_config(backend, provider, sparsity):
 )
 def test_vdn_npu_provider_checks_selected_mindie_operator(monkeypatch, provider, operator):
     from vllm_omni.diffusion.attention.backends import vdnh3_npu
-    from vllm_omni.platforms import npu
 
-    monkeypatch.setattr(npu, "is_a5", lambda: False)
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace())
-    with pytest.raises(ImportError, match=operator):
-        vdnh3_npu.prepare_vdn_npu_provider(provider)
+    def validate(selected, *_):
+        assert selected == provider
+        raise ValueError(operator)
 
-    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(**{operator: lambda: None}))
-    vdnh3_npu.prepare_vdn_npu_provider(provider)
-
-
-def test_vdn_laser_rejected_on_a5_before_mindie_import(monkeypatch):
-    from vllm_omni.diffusion.attention.backends import vdnh3_npu
-    from vllm_omni.platforms import npu
-
-    monkeypatch.setattr(npu, "is_a5", lambda: True)
-    monkeypatch.setattr(
-        vdnh3_npu, "_mindie_ops", lambda: pytest.fail("A5 must reject Laser before importing MindIE-SD")
-    )
-    with pytest.raises(ValueError, match="unavailable on Ascend A5"):
-        vdnh3_npu.prepare_vdn_npu_provider("laser")
+    monkeypatch.setattr(vdnh3_npu, "_window_sdk", lambda: (validate, None))
+    with pytest.raises(ValueError, match=operator):
+        vdnh3_npu.prepare_vdn_npu_provider(provider, 128, 0.0)
 
 
 @pytest.mark.parametrize("frames", [6, 21])

@@ -20,7 +20,7 @@ def test_independent_group_order_and_selection(monkeypatch, degree):
         return local if degree in ranks else None
 
     modules = SimpleNamespace(create_hccl_window_group=create, create_aicpu_window_group=None)
-    monkeypatch.setitem(sys.modules, "mindiesd.parallel.vdn_collectives", modules)
+    monkeypatch.setitem(sys.modules, "mindiesd.parallel", modules)
     monkeypatch.setattr(parallel_state, "_SP_WINDOW_RETURN", None)
     monkeypatch.setattr(parallel_state, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     monkeypatch.setattr(parallel_state.torch.distributed, "get_world_size", lambda: degree * 2)

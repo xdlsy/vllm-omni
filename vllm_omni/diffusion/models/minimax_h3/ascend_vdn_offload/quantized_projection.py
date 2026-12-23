@@ -44,8 +44,7 @@ def try_qbmm_swiglu(linear: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
         return None
 
     import torch_npu
-    from mindiesd.fused_ops import eagle_quant_batch_matmul_swiglu
-    from mindiesd.layers.vdn_weight_layout import int8_swiglu_supported
+    from mindiesd.layers.vdn_weight_layout import try_int8_swiglu
 
     if isinstance(linear, AscendW8A8Projection):
         weight, scale = linear.w8_weight, linear.w8_scale
@@ -60,20 +59,11 @@ def try_qbmm_swiglu(linear: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
             return None
         weight, scale = linear.weight, linear.weight_scale
     nz_weight = getattr(linear, "_eagle_swiglu_weight_nz", None)
-    use_nz = nz_weight is not None and int8_swiglu_supported(x, nz_weight, scale, transpose_x2=True)
-    if not use_nz:
-        if getattr(weight, "_vdn_pretransposed_fc1", False):
-            weight = weight.contiguous()
-        if not int8_swiglu_supported(x, weight, scale):
-            return None
-    values, scales = dynamic_int8_activation(x, torch_npu.npu_dynamic_quant)
-    if use_nz:
-        result = eagle_quant_batch_matmul_swiglu(
-            values, nz_weight, scale, pertoken_scale=scales, output_dtype=x.dtype, transpose_weight=True
-        )
-    else:
-        result = eagle_quant_batch_matmul_swiglu(values, weight, scale, pertoken_scale=scales, output_dtype=x.dtype)
-    return result.reshape(*x.shape[:-1], weight.shape[-1] // 2)
+    return try_int8_swiglu(
+        x, weight, scale, nz_weight=nz_weight,
+        pretransposed=getattr(weight, "_vdn_pretransposed_fc1", False),
+        quantize=lambda tensor: dynamic_int8_activation(tensor, torch_npu.npu_dynamic_quant),
+    )
 
 
 def _resident_weight_can_use_nz(layer: nn.Module) -> bool:
