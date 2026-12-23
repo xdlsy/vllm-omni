@@ -290,7 +290,15 @@ class VDNCheckpoint:
             len(self._fused),
             len(self._branch_names),
         )
+        self.release_loras()
+
+    def release_loras(self) -> None:
+        """Release adapter tensors after fusion or validated overlay installation."""
         self._loras.clear()
+
+    @property
+    def overlay_sources(self) -> tuple[Path, set[str]]:
+        return self._branch_file, set(self._loras)
 
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
         if partition != "fl2va":

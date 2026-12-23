@@ -127,9 +127,6 @@ class FileBackedBlockOffloader:
         for entry in entries:
             self._bind_tensor(entry, self._offloaded_tensors[entry["runtime_name"]])
 
-    def _convert_weight_layout(self, entry: dict, storage: torch.Tensor) -> None:
-        """Apply an adapter's in-place layout conversion on the copy stream."""
-
     def _load_resident_tensors(self) -> None:
         assert self.copy_stream is not None
         copy_pending = False
@@ -151,7 +148,6 @@ class FileBackedBlockOffloader:
                                 destination_offset + offset : destination_offset + offset + size
                             ].copy_(self.cpu_slots[0].view(torch.uint8)[:size], non_blocking=True)
                             copy_pending = True
-                    self._convert_weight_layout(entry, storage)
                     self._bind_tensor(entry, storage)
                 finally:
                     del storage
@@ -240,8 +236,6 @@ class FileBackedBlockOffloader:
             if weights is self.gpu_slots[slot] and compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
             weights[:size].copy_(staging, non_blocking=True)
-            for entry in block["parameters"]:
-                self._convert_weight_layout(entry, self._block_tensor(entry, weights))
             ready.record(self.copy_stream)
         self.h2d_done[slot] = ready
         self.stats["h2d_bytes"] += block["bytes"]
