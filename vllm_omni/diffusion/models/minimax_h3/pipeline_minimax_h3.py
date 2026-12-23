@@ -140,6 +140,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .ascend_vdn_config import AscendVDNOffloadConfig
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -874,6 +875,7 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _ascend_vdn_offload: AscendVDNOffloadConfig | None = None
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1323,6 +1325,7 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        self._ascend_vdn_offload = AscendVDNOffloadConfig.from_additional_config(additional_config)
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
@@ -1642,7 +1645,7 @@ class MiniMaxH3Pipeline(
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed else nullcontext():
+        with torch.device("meta") if self._ascend_vdn_offload is not None or file_backed else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
@@ -1676,10 +1679,43 @@ class MiniMaxH3Pipeline(
             self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
+        vdn_dynamic_video = additional_config.get("minimax_h3_vdn_dynamic_video", False)
+        if not isinstance(vdn_dynamic_video, bool):
+            raise ValueError("minimax_h3_vdn_dynamic_video must be a boolean")
+        if vdn_dynamic_video and (self._vdn is None or self.device.type != "npu"):
+            raise ValueError("minimax_h3_vdn_dynamic_video requires a VDN-H3 checkpoint on Ascend")
         if self._vdn is not None:
+            if modular:
+                raise ValueError("VDN-H3 requires the native MiniMax-H3 checkpoint partitions")
             self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
+            logger.info(
+                "VDN-H3 %s: base DiT=%s, requested revision=%s, FL2VA-trained adapter=%s",
+                "experimental transfer to native Ref2VA" if self.partition == "ref2va" else "FL2VA",
+                model_path / transformer_component,
+                od_config.revision,
+                self._vdn.root,
+            )
             # The hybrid modules must exist before the branch tensors stream in.
-            self.transformer.enable_vdn(self._vdn.config)
+            with torch.device("meta") if self._ascend_vdn_offload is not None else nullcontext():
+                self.transformer.enable_vdn(replace(self._vdn.config, npu_dynamic_video=vdn_dynamic_video))
+            if self._ascend_vdn_offload is not None:
+                from .ascend_vdn_offload import install_ascend_vdn_offload
+
+                offload = self._ascend_vdn_offload
+                with torch.device("cpu"):
+                    names, self._file_backed_dit = install_ascend_vdn_offload(
+                        self.transformer,
+                        self._vdn,
+                        self.device,
+                        model_path / transformer_component,
+                        fused_weights_dir=offload.fused_weights_dir,
+                        w8a8_weights_dir=offload.w8a8_weights_dir,
+                        num_slots=offload.num_slots,
+                    )
+                self._file_backed_weight_names = {f"transformer.{name}" for name in names}
+                self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
+        elif self._ascend_vdn_offload is not None:
+            raise ValueError("Ascend VDN weight streaming requires a compatible VDN adapter")
         if self._vdn is None and not modular:
             self._regenerate = self._load_refinement_adapter(od_config)
         if self._regenerate is not None:
@@ -2051,7 +2087,7 @@ class MiniMaxH3Pipeline(
             if component is None:
                 continue
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
-        if self._vdn is not None:
+        if self._vdn is not None and self._ascend_vdn_offload is None:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
         if self._fasth3 is not None:
             # load_weights only warns on a parameter the model does not have, so
@@ -4664,7 +4700,10 @@ class MiniMaxH3Pipeline(
             num_inference_steps=num_steps,
             extra_args=extra,
         )
-        if quality_plan.cache_dit is not None and getattr(self, "_file_backed_offload", False):
+        if quality_plan.cache_dit is not None and (
+            getattr(self, "_file_backed_offload", False)
+            or self._ascend_vdn_offload is not None
+        ):
             raise OmniClientError(
                 "MiniMax H3 Cache-DiT cannot be combined with file-backed offload; use quality=lossless."
             )
