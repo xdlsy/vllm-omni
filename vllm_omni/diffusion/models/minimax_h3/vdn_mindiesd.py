@@ -19,6 +19,7 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 
 from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size, get_sp_group
+from vllm_omni.diffusion.layers.norm import RMSNorm
 
 from .minimax_h3_blocks import MINIMAX_H3_LASER_INPUT_SCALE, MiniMaxH3Attention, _vdn_requires_vdnh3_candidate
 from .vdnh3 import VDNConfig, _column, _replicated
@@ -162,6 +163,11 @@ class OmniVDNAttention(vdn_attention):
         checks = attention._schedule_candidate_checks
         checks[checks.index(old._vsa_candidate_needs_gate)] = self._vsa_candidate_needs_gate
         attention.add_schedule_candidate_check(self._check_vdn_candidate)
+
+    def rms_norm_eps(self, norm: torch.nn.Module) -> float | None:
+        if norm.__class__ is RMSNorm:
+            return norm.variance_epsilon
+        return super().rms_norm_eps(norm)
 
     def _matches_window(self, spec: Any) -> bool:
         return self._vdn_window == _window_request(spec)

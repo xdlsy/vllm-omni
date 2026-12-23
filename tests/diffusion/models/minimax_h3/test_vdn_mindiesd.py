@@ -280,6 +280,13 @@ def test_installation_requires_the_vdnh3_backend(sdk):
     assert old.attention._schedule_candidate_checks[-1].__self__ is old
 
 
+def test_standard_qk_norm_exposes_its_actual_epsilon(sdk):
+    old = old_layer()
+    old.q_norm = blocks._norm(DIM, eps=1e-3)
+    layer = install(resolve("torch"), old)
+    assert layer.q_norm is old.q_norm and layer.rms_norm_eps(layer.q_norm) == 1e-3
+
+
 def test_install_keeps_names_factories_and_schedule_checks(sdk):
     layer = install(resolve("torch"))
     legacy = vdnh3.VDNH3HybridAttention(
