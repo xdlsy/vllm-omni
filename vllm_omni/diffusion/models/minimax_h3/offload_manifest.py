@@ -11,47 +11,66 @@ from pathlib import Path
 
 import torch
 
+CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8}
+_DTYPE_NAMES = {dtype: name for name, dtype in CHECKPOINT_DTYPES.items()}
+
+
+def read_weight_shard(path: Path, names: set[str] | None = None) -> tuple[dict[str, dict], dict]:
+    """Read and validate one safetensors header without materializing weights."""
+    file_bytes = path.stat().st_size
+    with path.open("rb") as handle:
+        header_size = int.from_bytes(handle.read(8), "little")
+        if not 0 < header_size <= file_bytes - 8:
+            raise ValueError(f"Invalid safetensors header size: {path}")
+        header_bytes = handle.read(header_size)
+    header = json.loads(header_bytes)
+    sources = {}
+    for name, source in header.items():
+        if name == "__metadata__" or (names is not None and name not in names):
+            continue
+        start, end = source["data_offsets"]
+        if not 0 <= start <= end <= file_bytes - 8 - header_size:
+            raise ValueError(f"Invalid checkpoint tensor byte range: {name}")
+        sources[name] = dict(
+            source_name=name,
+            shard=str(path),
+            file_offset=8 + header_size + start,
+            bytes=end - start,
+            shape=source["shape"],
+            dtype=source["dtype"],
+        )
+    shard = dict(
+        shard=str(path),
+        header_bytes=8 + header_size,
+        header_sha256=hashlib.sha256(header_bytes).hexdigest(),
+        file_bytes=file_bytes,
+    )
+    return sources, shard
+
 
 def read_weight_sources(root: Path) -> tuple[dict[str, dict], list[dict]]:
-    """Read safetensors headers without materializing checkpoint tensors."""
-    index_path = next(root.glob("*.safetensors.index.json"))
+    """Read indexed safetensors headers without materializing checkpoint tensors."""
+    index_path = next(root.glob("*.safetensors.index.json"), None)
+    if index_path is None:
+        raise ValueError(f"Missing safetensors weight index: {root}")
     weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+    names_by_file: dict[str, set[str]] = {}
+    for name, filename in weight_map.items():
+        names_by_file.setdefault(filename, set()).add(name)
     sources, shards = {}, []
-    for filename in sorted(set(weight_map.values())):
-        path = root / filename
-        with path.open("rb") as handle:
-            header_size = int.from_bytes(handle.read(8), "little")
-            header_bytes = handle.read(header_size)
-        header = json.loads(header_bytes)
-        file_bytes = path.stat().st_size
-        shards.append(
-            dict(
-                shard=filename,
-                header_bytes=8 + header_size,
-                header_sha256=hashlib.sha256(header_bytes).hexdigest(),
-                file_bytes=file_bytes,
-            )
-        )
-        for name, source in header.items():
-            if name == "__metadata__" or weight_map.get(name) != filename:
-                continue
-            start, end = source["data_offsets"]
-            if not 0 <= start <= end <= file_bytes - 8 - header_size:
-                raise ValueError(f"Invalid checkpoint tensor byte range: {name}")
-            sources[name] = dict(
-                source_name=name,
-                shard=filename,
-                file_offset=8 + header_size + start,
-                bytes=end - start,
-                shape=source["shape"],
-                dtype=source["dtype"],
-            )
+    for filename, names in sorted(names_by_file.items()):
+        entries, shard = read_weight_shard(root / filename, names)
+        shard["shard"] = filename
+        for entry in entries.values():
+            entry["shard"] = filename
+        sources.update(entries)
+        shards.append(shard)
     return sources, shards
 
 
 def make_tensor_entry(name: str, tensor: torch.Tensor, sources: list[dict], *, buffer: bool = False) -> dict:
     """Validate one meta tensor and describe its ordered source slices."""
-    dtype = {torch.bfloat16: "BF16", torch.float32: "F32"}.get(tensor.dtype)
+    dtype = _DTYPE_NAMES.get(tensor.dtype)
     parts = [dict(source) for source in sources]
     shape = list(parts[0]["shape"])
     rows = 0
