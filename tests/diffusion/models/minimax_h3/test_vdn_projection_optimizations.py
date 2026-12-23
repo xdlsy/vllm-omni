@@ -282,7 +282,7 @@ def test_resident_nz_capability_and_rebind_fallback(monkeypatch, mock_nz_runtime
         probe_nz_weights=probe,
     )
     monkeypatch.setattr(projection, "_resident_weight_can_use_nz", lambda _: True)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     monkeypatch.setattr(
         logger_module,
         "init_logger",
@@ -323,9 +323,9 @@ def test_qbmm_dispatch_rejects_ineligible_and_preserves_output_shape(monkeypatch
         sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=lambda _: ("converted-input", "token-scale"))
     )
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_quant_batch_matmul_swiglu=launch))
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "int8_swiglu_supported", lambda *_: False)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
     assert try_qbmm_swiglu(layer, x) is None
     layout.int8_swiglu_supported = lambda *_: True
     layer.tp_size = 2
@@ -399,9 +399,9 @@ def test_qbmm_dispatch_preserves_scales_for_nz(
     fused_ops = _load_mindiesd_validation_module("mindiesd.fused_ops")
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", fused_ops)
     monkeypatch.setitem(sys.modules, "mindiesd.layers._custom_ops", SimpleNamespace(eagle_quant_batch_matmul_swiglu=launch))
-    layout = _load_mindiesd_validation_module("mindiesd.layers.vdn_weight_layout")
+    layout = _load_mindiesd_validation_module("mindiesd.layers.weight_layout")
     monkeypatch.setattr(layout, "int8_swiglu_supported", lambda *_, transpose_x2=False: not transpose_x2 or use_nz)
-    monkeypatch.setitem(sys.modules, "mindiesd.layers.vdn_weight_layout", layout)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
 
     actual = projection.try_qbmm_swiglu(layer, x)
     assert torch.equal(actual, expected.reshape(2, 3, 2))

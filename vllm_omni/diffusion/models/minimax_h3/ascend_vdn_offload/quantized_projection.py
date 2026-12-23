@@ -44,7 +44,7 @@ def try_qbmm_swiglu(linear: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
         return None
 
     import torch_npu
-    from mindiesd.layers.vdn_weight_layout import try_int8_swiglu
+    from mindiesd.layers.weight_layout import try_int8_swiglu
 
     if isinstance(linear, AscendW8A8Projection):
         weight, scale = linear.w8_weight, linear.w8_scale
@@ -88,7 +88,7 @@ def _resident_weight_can_use_nz(layer: nn.Module) -> bool:
 
 
 def _rebind_resident_weight_nz(weight: torch.Tensor) -> None:
-    from mindiesd.layers.vdn_weight_layout import allocate_nz_weight, is_nz_weight
+    from mindiesd.layers.weight_layout import allocate_nz_weight, is_nz_weight
 
     previous = weight.data
     replacement = allocate_nz_weight(weight.shape, weight.dtype, weight.device)
@@ -101,7 +101,7 @@ def _rebind_resident_weight_nz(weight: torch.Tensor) -> None:
 
 def convert_resident_weights_nz(model: nn.Module) -> None:
     """Preconvert eligible resident DiT linears after their weights are loaded."""
-    from mindiesd.layers.vdn_weight_layout import (
+    from mindiesd.layers.weight_layout import (
         is_nz_weight,
         nz_weights_available,
         probe_nz_weights,
