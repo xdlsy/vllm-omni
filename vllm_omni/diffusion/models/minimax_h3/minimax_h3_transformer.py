@@ -50,7 +50,6 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
-from .vdn_offload import VDN_OFFLOAD
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
@@ -66,7 +65,7 @@ from .minimax_h3_blocks import (
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
-from .vdnh3 import VDNConfig
+from .vdnh3 import VDN_OFFLOAD, VDNConfig
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import (
