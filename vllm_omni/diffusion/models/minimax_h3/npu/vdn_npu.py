@@ -122,6 +122,12 @@ def build_vdn_attention(
 
     tp = get_tp_group().device_group if get_tensor_model_parallel_world_size() > 1 else None
     ulysses = get_sp_group().ulysses_group if get_sequence_parallel_world_size() > 1 else None
+    parallel = dict(tp_group=tp, ulysses_group=ulysses)
+    if ulysses is not None:
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_window_return_group
+
+        if (window_group := get_sp_window_return_group()) is not None:
+            parallel["window_return_group"] = window_group
     runtime = dict(
         config=dict(
             hidden_size=arch.hidden_size,
@@ -135,7 +141,7 @@ def build_vdn_attention(
         window_backend=getattr(spec, "vdn_npu_provider", None),
         linear_backend=linear_backend,
         streaming=streaming,
-        parallel=None if tp is None and ulysses is None else dict(tp_group=tp, ulysses_group=ulysses),
+        parallel=parallel if tp is not None or ulysses is not None else None,
     )
 
     class NPUVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
@@ -228,6 +234,13 @@ def build_vdn_attention(
             _, backend, spec = self.attention.effective_attention()
             if backend is None or backend.get_name() != "VDNH3_ATTN" or not self._matches_window(spec):
                 raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
+            layout = dict(
+                used=vdn_window.used,
+                text_len=vdn_window.text_len,
+                video_start=vdn_window.video_start,
+                grid=(vdn_window.num_frames, vdn_window.frame_height, vdn_window.frame_width),
+            )
+            frame_stats = self.prepare_frame_stats(x, layout=layout) if self.sp_size > 1 else None
             qkv = self.qkv_proj(x)
             qkv = qkv[0] if isinstance(qkv, tuple) else qkv
             q, k, v = qkv.unflatten(-1, (3, self.local_heads, self.head_dim)).unbind(1)
@@ -237,12 +250,8 @@ def build_vdn_attention(
                 k=k,
                 v=v,
                 rope=rope_table,
-                layout=dict(
-                    used=vdn_window.used,
-                    text_len=vdn_window.text_len,
-                    video_start=vdn_window.video_start,
-                    grid=(vdn_window.num_frames, vdn_window.frame_height, vdn_window.frame_width),
-                ),
+                layout=layout,
+                frame_stats=frame_stats,
             )
 
     return NPUVDNAttention

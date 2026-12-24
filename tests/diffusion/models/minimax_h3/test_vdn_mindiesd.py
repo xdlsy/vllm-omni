@@ -74,7 +74,14 @@ class SDKLayer(nn.Module):
         linear.norm.weight = nn.Parameter(torch.zeros(dim, dtype=torch.bfloat16))
         self.vdn.to_out_linear = layer_factory("row", heads * dim, hidden, bias=False, name="vdn.to_out_linear")
 
-    def forward(self, hidden_states, q, k, v, *, rope, layout):
+    def prepare_frame_stats(self, hidden_states, *, layout):
+        return hidden_states, layout
+
+    def forward(self, hidden_states, q, k, v, *, rope, layout, frame_stats=None):
+        if self.sp_size > 1:
+            assert frame_stats[0] is hidden_states and frame_stats[1] is layout
+        else:
+            assert frame_stats is None
         self.calls.append((hidden_states, q, k, v, rope, layout))
         self.sentinel = torch.ones(len(hidden_states), self.options["config"]["hidden_size"], dtype=torch.bfloat16)
         return self.sentinel
@@ -344,12 +351,17 @@ def test_schedule_check_rejects_another_window_at_startup(sdk, provider):
 @pytest.mark.parametrize("provider", [None, "laser"])
 def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch, provider):
     group = object()
+    window_group = object() if provider else None
+    monkeypatch.setattr(sdk, "get_sp_window_return_group", lambda: window_group)
     monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 8)
     monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=group))
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     spec = SimpleNamespace(vdn_npu_provider=provider)
     layer = install(resolve("fla_npu", spec=spec, **OFFLOAD), spec)
-    assert layer.options["parallel"] == {"tp_group": None, "ulysses_group": group}
+    expected = {"tp_group": None, "ulysses_group": group}
+    if window_group is not None:
+        expected["window_return_group"] = window_group
+    assert layer.options["parallel"] == expected
     assert layer.options["window_backend"] == provider
     assert layer.attention.skip_sequence_parallel
     x = torch.zeros(ROWS // 8, HIDDEN, dtype=torch.bfloat16)

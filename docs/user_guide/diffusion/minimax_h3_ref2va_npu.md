@@ -8,6 +8,13 @@ Use eager, non-streaming, full-request execution and submit one request
 at a time. The SP8 path uses strict Ulysses with an unchunked HCCL all-to-all.
 Keep other DiT weight managers disabled.
 
+With `minimax_h3_vdn_mindiesd=fla_npu`, the adapter also accepts pure Ulysses
+SP2 and SP4 if the worker memory budget allows. Use the same settings on all ranks.
+Frame statistics start before QKV projection. By default both return paths share
+the Ulysses process group. Set `VLLM_OMNI_VDN_HCCL_WINDOW_GROUP=1` for a separate
+window return group, or `VLLM_OMNI_VDN_AICPU_WINDOW_GROUP=1` with a qualified
+`VLLM_OMNI_VDN_AICPU_WINDOW_RUNTIME` for AICPU mode. The flags are mutually exclusive.
+
 This example uses MindIE-SD Laser on eight Ascend A2 devices. Reference
 image, video, and audio tokens remain global context. The
 [VDN-H3 backend guide](attention_backends/vdnh3_attn.md#ascend-window-attention)
