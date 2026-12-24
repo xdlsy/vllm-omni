@@ -37,11 +37,12 @@ import json
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import regex as re
 import torch
 import torch.nn.functional as F
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from safetensors import safe_open
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -157,6 +158,39 @@ def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
     return nested if (nested / "model_spec.json").is_file() else local
 
 
+VDN_OFFLOAD = "minimax_h3_ascend_vdn_offload"
+
+
+class AscendVDNOffloadConfig(BaseModel):
+    """Cache overlays under VLLM_CACHE_ROOT by default, or supply both prepared directories."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fused_weights_dir: Path | None = None
+    w8a8_weights_dir: Path | None = None
+    cache_dir: Path | None = None
+    num_slots: Annotated[int, Field(strict=True, ge=2, le=3)] = 3
+
+    @field_validator("fused_weights_dir", "w8a8_weights_dir", "cache_dir")
+    @classmethod
+    def validate_absolute_path(cls, path: Path | None) -> Path | None:
+        if path is not None and not path.is_absolute():
+            raise ValueError("Weight directories must be absolute paths")
+        return path
+
+    @model_validator(mode="after")
+    def check_sources(self):
+        if (self.fused_weights_dir is None) != (self.w8a8_weights_dir is None):
+            raise ValueError("Supply both fused_weights_dir and w8a8_weights_dir or omit both")
+        if self.cache_dir is not None and self.fused_weights_dir is not None:
+            raise ValueError("cache_dir is only used for automatic VDN weight preparation")
+        return self
+
+    @classmethod
+    def from_additional_config(cls, config: Mapping[str, object] | None) -> "AscendVDNOffloadConfig | None":
+        return cls.model_validate(config[VDN_OFFLOAD]) if config and VDN_OFFLOAD in config else None
+
+
 class VDNCheckpoint:
     """An exploded OpenVDN ``weights`` artifact applied over base H3 FL2VA."""
 
@@ -267,12 +301,15 @@ class VDNCheckpoint:
             yield name, self._fuse(name, weight)
         with safe_open(self._branch_file, framework="pt", device="cpu") as f:
             for name in f.keys():
-                match = _BRANCH_KEY.match(name)
-                if match is None:
-                    raise ValueError(f"{self._branch_file}: unexpected tensor {name}")
-                native = f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"
+                native = self.branch_name(name)
                 self._branch_names.add(native)
                 yield native, f.get_tensor(name)
+
+    def branch_name(self, name: str) -> str:
+        match = _BRANCH_KEY.fullmatch(name)
+        if match is None:
+            raise ValueError(f"{self._branch_file}: unexpected tensor {name}")
+        return f"blocks.{match.group(1)}.attn.vdn.{match.group(2)}"
 
     def validate(self, loaded: set[str], expected_branch: set[str]) -> None:
         """Every LoRA met its parameter and every branch tensor has a home."""
@@ -290,7 +327,15 @@ class VDNCheckpoint:
             len(self._fused),
             len(self._branch_names),
         )
+        self.release_loras()
+
+    def release_loras(self) -> None:
+        """Release adapter tensors after fusion or validated overlay installation."""
         self._loras.clear()
+
+    @property
+    def overlay_sources(self) -> tuple[Path, set[str]]:
+        return self._branch_file, set(self._loras)
 
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
         if partition != "fl2va":
