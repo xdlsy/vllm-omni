@@ -3,9 +3,7 @@
 
 """MiniMax-H3 VDN delegated to MindIE-SD's ``vdn_attention`` layer."""
 
-import importlib
 import sys
-from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -22,7 +20,6 @@ from vllm_omni.diffusion.models.minimax_h3 import vdnh3
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 HEADS, DIM, HIDDEN, ROWS = 8, 4, 32, 24
-ADAPTER = "vllm_omni.diffusion.models.minimax_h3.attention.vdn_mindiesd"
 OFFLOAD = {
     "minimax_h3_ascend_vdn_offload": {"fused_weights_dir": Path.cwd() / "f", "w8a8_weights_dir": Path.cwd() / "w"}
 }
@@ -103,47 +100,50 @@ def sdk(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
     monkeypatch.setitem(sys.modules, "mindiesd.layers", ModuleType("mindiesd.layers"))
     monkeypatch.setitem(sys.modules, "mindiesd.layers.flash_attn", flash_attn)
-    parent = importlib.import_module(ADAPTER.rpartition(".")[0])
-    monkeypatch.delitem(sys.modules, ADAPTER, raising=False)
-    monkeypatch.delattr(parent, "vdn_mindiesd", raising=False)
+    from vllm import distributed
+    from vllm.model_executor.layers import linear
+
+    from vllm_omni.diffusion.distributed import parallel_state
+
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(vdnh3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(vdnh3, "_column", Linear)
     monkeypatch.setattr(vdnh3, "_replicated", lambda i, o, *, prefix: Linear(i, o, prefix=prefix))
     monkeypatch.setattr(vdnh3, "RowParallelLinear", Linear)
     Linear.built.clear()
-    module = importlib.import_module(ADAPTER)
-    monkeypatch.setattr(module, "RowParallelLinear", Linear)
-    monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(module, "get_sequence_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(module, "get_tp_group", lambda: pytest.fail("TP1 passes no TP group"))
-    monkeypatch.setattr(module, "get_sp_group", lambda: pytest.fail("no sequence parallelism"))
-    yield module
-    sys.modules.pop(ADAPTER, None)
-    del parent.vdn_mindiesd
+    monkeypatch.setattr(linear, "RowParallelLinear", Linear)
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: pytest.fail("TP1 passes no TP group"))
+    monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "get_sp_group", lambda: pytest.fail("no sequence parallelism"))
+    return parallel_state
 
 
-def resolve(linear, checkpoint=True, *, spec=None, **additional):
+def resolve(linear, checkpoint=True, *, spec=None, eps=1e-5, **additional):
     config = {"minimax_h3_vdn_mindiesd": linear, **additional} if linear is not None else dict(additional)
     od_config = SimpleNamespace(
         additional_config=config,
         diffusion_attention_config=None if spec is None else SimpleNamespace(resolve_with_source=lambda *_: (spec, "")),
     )
     arch = SimpleNamespace(
-        hidden_size=HIDDEN, num_attention_heads=HEADS, attention_head_dim=DIM, qk_norm_eps=1e-5, rope_inv_freq_len=1
+        hidden_size=HIDDEN, num_attention_heads=HEADS, attention_head_dim=DIM, qk_norm_eps=eps, rope_inv_freq_len=1
     )
-    return vdnh3.resolve_vdn_mindiesd(
+    return vdnh3.resolve_vdn_attention(
         od_config,
         SimpleNamespace(config=vdnh3.VDNConfig(0, 1, "none", True, False, "alpha", ())) if checkpoint else None,
         lambda: arch,
     )
 
 
-def install(runtime, spec=None, *, backend=VDN):
-    sdk = importlib.import_module(ADAPTER)
-    arch = SimpleNamespace(**runtime["config"], norm_eps=1e-5, adaln_out_features=18 * HIDDEN)
-    arch.attention_head_dim = arch.head_dim
-    arch.num_attention_heads = arch.num_heads
+def install(attention_cls, spec=None, *, backend=VDN, eps=1e-5):
+    arch = SimpleNamespace(
+        hidden_size=HIDDEN,
+        attention_head_dim=DIM,
+        num_attention_heads=HEADS,
+        norm_eps=1e-5,
+        qk_norm_eps=eps,
+        adaln_out_features=18 * HIDDEN,
+    )
     checks = []
 
     def attention(**kwargs):
@@ -159,14 +159,14 @@ def install(runtime, spec=None, *, backend=VDN):
         return Linear(kwargs.pop("hidden_size"), 3 * HEADS * DIM, **kwargs)
 
     with (
-        patch.object(sdk, "build_attention", attention),
+        patch("vllm_omni.diffusion.attention.layer.build_attention", attention),
         patch.object(blocks, "QKVParallelLinear", qkv),
         patch.object(blocks, "MiniMaxH3MLP", return_value=nn.Identity()),
         patch.object(blocks, "MiniMaxH3AdalnProj", return_value=nn.Identity()),
         patch.object(blocks.MiniMaxH3Attention, "__init__", side_effect=AssertionError("native layer constructed")),
     ):
         block = blocks.MiniMaxH3DiTBlock(
-            arch, None, prefix="blocks.0", layer_index=0, attention_cls=partial(sdk.OmniVDNAttention, runtime=runtime)
+            arch, None, prefix="blocks.0", layer_index=0, attention_cls=attention_cls
         )
     transformer.MiniMaxH3DiTModel._mark_missing_params_required(block)
     return block.attn
@@ -190,15 +190,13 @@ def window():
 def test_unset_switch_keeps_the_in_tree_path_off_ascend(monkeypatch):
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setitem(sys.modules, "mindiesd", None)
-    monkeypatch.setitem(sys.modules, ADAPTER, None)
     assert resolve(None) is None and resolve(None, **OFFLOAD) is None
 
 
 def test_npu_uses_sd_decisions_without_an_explicit_switch(sdk, monkeypatch):
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     assert resolve(None, checkpoint=False) is None
-    runtime = resolve(None)
-    options = install(runtime).options
+    options = install(resolve(None)).options
     assert not options["streaming"]
     assert options["linear_backend"] is None and options["window_backend"] is None
 
@@ -215,6 +213,11 @@ def test_explicit_sdk_requires_checkpoint():
 
 def test_missing_sdk_is_reported(monkeypatch):
     monkeypatch.setitem(sys.modules, "mindiesd", None)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.flash_attn", None)
+    from vllm_omni.diffusion.models.minimax_h3.npu import vdn_npu
+
+    eye = torch.eye(2)
+    torch.testing.assert_close(vdn_npu.newton_schulz_inverse(eye), eye)
     with pytest.raises(ImportError, match="minimax_h3_vdn_mindiesd='torch'.*MindIE-SD"):
         resolve("torch")
 
@@ -227,7 +230,7 @@ def test_fla_npu_accepts_weight_streaming_on_ascend(sdk, monkeypatch):
 
 def test_runtime_maps_the_checkpoint_and_window_options(sdk):
     spec = SimpleNamespace(vdn_npu_provider="laser")
-    runtime = resolve("torch", spec=spec)
+    runtime = install(resolve("torch", spec=spec), spec).options
     assert runtime["linear_backend"] == "torch"
     assert runtime["window_backend"] == "laser"
     assert runtime["parallel"] is None
@@ -241,9 +244,7 @@ def test_installation_requires_the_vdnh3_backend(sdk):
 
 
 def test_standard_qk_norm_exposes_its_actual_epsilon(sdk):
-    runtime = resolve("torch")
-    runtime["config"]["qk_norm_eps"] = 1e-3
-    layer = install(runtime)
+    layer = install(resolve("torch", eps=1e-3), eps=1e-3)
     assert layer.rms_norm_eps(layer.q_norm) == 1e-3
 
 
@@ -347,9 +348,8 @@ def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch, 
     monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=group))
     monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
     spec = SimpleNamespace(vdn_npu_provider=provider)
-    runtime = resolve("fla_npu", spec=spec, **OFFLOAD)
-    assert runtime["parallel"] == {"tp_group": None, "ulysses_group": group}
-    layer = install(runtime, spec)
+    layer = install(resolve("fla_npu", spec=spec, **OFFLOAD), spec)
+    assert layer.options["parallel"] == {"tp_group": None, "ulysses_group": group}
     assert layer.options["window_backend"] == provider
     assert layer.attention.skip_sequence_parallel
     x = torch.zeros(ROWS // 8, HIDDEN, dtype=torch.bfloat16)

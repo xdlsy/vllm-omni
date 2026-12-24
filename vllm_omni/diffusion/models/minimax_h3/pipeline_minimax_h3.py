@@ -245,7 +245,7 @@ from .vae import (
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdn_offload import VDN_OFFLOAD, AscendVDNOffloadConfig
-from .vdnh3 import VDNCheckpoint, resolve_vdn_mindiesd
+from .vdnh3 import VDNCheckpoint, resolve_vdn_attention
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -1657,12 +1657,10 @@ class MiniMaxH3Pipeline(
             )
         elif streaming:
             raise ValueError("Ascend VDN weight streaming requires a compatible VDN adapter")
-        vdn_sdk = resolve_vdn_mindiesd(od_config, self._vdn, lambda: MiniMaxH3DiTArchConfig.from_mapping(base_config))
-        dit_options = {}
-        if vdn_sdk is not None:
-            from .attention.vdn_mindiesd import OmniVDNAttention
-
-            dit_options["attention_cls"] = partial(OmniVDNAttention, runtime=vdn_sdk)
+        vdn_attention_cls = resolve_vdn_attention(
+            od_config, self._vdn, lambda: MiniMaxH3DiTArchConfig.from_mapping(base_config)
+        )
+        dit_options = {"attention_cls": vdn_attention_cls} if vdn_attention_cls is not None else {}
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
         with torch.device("meta") if streaming or file_backed else nullcontext():
             self.transformer = transformer_cls(
@@ -1706,7 +1704,7 @@ class MiniMaxH3Pipeline(
                 od_config.revision,
                 self._vdn.root,
             )
-            if vdn_sdk is None:
+            if vdn_attention_cls is None:
                 self.transformer.enable_vdn(self._vdn.config)
             else:
                 self.transformer.vdn_config = self._vdn.config

@@ -391,7 +391,7 @@ class VDNCheckpoint:
 VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
 
 
-def resolve_vdn_mindiesd(
+def resolve_vdn_attention(
     od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any]
 ) -> Any | None:
     """Use MindIE-SD for Ascend VDN, leaving other platforms native unless explicitly requested."""
@@ -402,13 +402,9 @@ def resolve_vdn_mindiesd(
         return None
     if checkpoint is None:
         raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
-    try:
-        from .attention.vdn_mindiesd import sdk_config
-    except ImportError as exc:
-        raise ImportError(
-            f"{VDN_MINDIESD}={linear!r} requires MindIE-SD with vdn_attention: {exc}"
-        ) from exc
-    return sdk_config(
+    from .npu.vdn_npu import build_vdn_attention
+
+    return build_vdn_attention(
         checkpoint.config,
         arch(),
         linear_backend=linear,
