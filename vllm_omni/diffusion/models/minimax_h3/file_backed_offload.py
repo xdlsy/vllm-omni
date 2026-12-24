@@ -221,7 +221,6 @@ class FileBackedBlockOffloader:
             self._stage_block(self.blocks[index], staging)
         self.stats["blocks_read"] += 1
 
-    @torch.inference_mode()
     def _host_block(self, index: int, slot: int) -> torch.Tensor:
         size = self.blocks[index]["bytes"] // 2
         staging = self.cpu_slots[slot][:size]
@@ -237,6 +236,15 @@ class FileBackedBlockOffloader:
             staging.copy_(source)
         return staging
 
+    def _prepare_block(self, block: dict, weights: torch.Tensor, slot: int) -> None:
+        """Finish layout changes before publishing the copy stream's ready event."""
+        for entry in block["parameters"]:
+            self._convert_weight_layout(entry, self._block_tensor(entry, weights))
+
+    def _prepared_tensor(self, entry: dict, weights: torch.Tensor, slot: int | None) -> torch.Tensor:
+        return self._block_tensor(entry, weights)
+
+    @torch.inference_mode()
     def _prefetch(
         self, index: int, slot: int, compute_done: torch.Event | None
     ) -> tuple[int, torch.Tensor, torch.Event]:
@@ -252,8 +260,7 @@ class FileBackedBlockOffloader:
             if weights is self.gpu_slots[slot] and compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
             weights[:size].copy_(staging, non_blocking=True)
-            for entry in block["parameters"]:
-                self._convert_weight_layout(entry, self._block_tensor(entry, weights))
+            self._prepare_block(block, weights, slot)
             ready.record(self.copy_stream)
         self.h2d_done[slot] = ready
         self.stats["h2d_bytes"] += block["bytes"]
@@ -314,7 +321,7 @@ class FileBackedBlockOffloader:
         entries = self.blocks[index]["parameters"]
         try:
             for entry in entries:
-                self._bind_tensor(entry, self._block_tensor(entry, weights))
+                self._bind_tensor(entry, self._prepared_tensor(entry, weights, slot))
             yield self.layers[index]
         finally:
             if slot is not None:

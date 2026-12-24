@@ -6,14 +6,16 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from ..vdnh3 import AscendVDNOffloadConfig, VDNCheckpoint
     from .vdn_quantization import AscendW8A8Projection
 
+logger = init_logger(__name__)
 _OFFLOAD_HOOK = "minimax_h3_vdn_offload"
 _DEVICE_SLOT_ALIGNMENT = 512
 
@@ -69,7 +72,7 @@ def build_weight_manifest(
     if config.fused_weights_dir is None:
         from .vdn_quantization import _cached_overlay
 
-        overlay, shards = _cached_overlay(config.cache_dir, base, checkpoint, model.arch, projections, device)
+        overlay, shards = _cached_overlay(config.cache_dir, base | branch, checkpoint, model.arch, projections, device)
         # Quantized projections consume the fused values directly, without a second BF16 copy.
         remaining = targets - {f"{name}.weight" for name in projections}
         _check_keys("Cached VDN", overlay, remaining | quantized_buffers.keys())
@@ -141,6 +144,107 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         super().__init__(model, model.blocks, manifest, device, num_slots=num_slots)
         self._read_executor: ThreadPoolExecutor | None = None
         self._host_cache: list[torch.Tensor] = []
+        self._runtime = getattr(getattr(model.blocks[0], "attn", None), "vdn_runtime", None)
+        self._nz_slots: list[dict[str, torch.Tensor]] = []
+        self._nz_keys: dict[str, str] = {}
+        self._transposed: set[str] = set()
+        self._source = object()
+        self._short_convs: dict[int, nn.Module] = {}
+        self._adaln_cache = getattr(model, "adaln_cache", None)
+
+    def _allocate_nz_slots(self) -> None:
+        """Allocate one reusable NZ matrix per projection and rotating device slot."""
+        if self._runtime is None or not self._runtime.weight_nz:
+            return
+        from mindiesd.layers.eagle_ffn_linear import eagle_swiglu_available, eagle_swiglu_nz_shape
+        from mindiesd.layers.weight_layout import allocate_nz_weight, probe_nz_weights
+
+        try:
+            probe_nz_weights(self.device, torch.int8)
+        except (RuntimeError, TypeError) as error:
+            logger.warning("VDN NZ probe failed on %s, keeping ND weights: %s", self.device, error)
+            return
+
+        eagle = self._runtime.qbmm_swiglu and eagle_swiglu_available(self.device)
+        shapes = {}
+        keys = {}
+        for block in self.blocks:
+            for entry in block["parameters"]:
+                name = entry["runtime_name"]
+                if not name.endswith(".w8_weight"):
+                    continue
+                key = name.split(".", 2)[2].removesuffix(".w8_weight")
+                shape = tuple(entry["shape"])
+                if key == "mlp.fc1" and self._runtime.qbmm_swiglu:
+                    shape = eagle_swiglu_nz_shape(shape) if eagle else None
+                if shapes.setdefault(key, shape) != shape:
+                    shapes[key] = None
+                keys[name] = key
+        eligible = {key: shape for key, shape in shapes.items() if shape is not None}
+        self._nz_keys = {name: key for name, key in keys.items() if key in eligible}
+        with self.copy_stream:
+            self._nz_slots = [
+                {key: allocate_nz_weight(shape, torch.int8, self.device) for key, shape in eligible.items()}
+                for _ in range(self.num_slots)
+            ]
+
+    def _transpose_host_fc1(self, block: dict, storage: torch.Tensor) -> None:
+        for entry in block["parameters"]:
+            name = entry["runtime_name"]
+            if self._nz_keys.get(name) == "mlp.fc1" and self._runtime.qbmm_swiglu:
+                source = self._block_tensor(entry, storage)
+                # Source and destination share the pinned block. Snapshot the transpose once.
+                source.view(*source.shape[::-1]).copy_(source.t().clone(memory_format=torch.contiguous_format))
+                self._transposed.add(name)
+
+    def _prepare_block(self, block: dict, weights: torch.Tensor, slot: int) -> None:
+        super()._prepare_block(block, weights, slot)
+        for entry in block["parameters"]:
+            name = entry["runtime_name"]
+            key = self._nz_keys.get(name)
+            if key is None:
+                continue
+            target = self._nz_slots[slot][key]
+            source = self._block_tensor(entry, weights)
+            if name in self._transposed:
+                target.copy_(source.view_as(target))
+            elif key == "mlp.fc1" and self._runtime.qbmm_swiglu:
+                from mindiesd.layers.eagle_ffn_linear import copy_eagle_swiglu_nz
+
+                copy_eagle_swiglu_nz(target, source)
+            else:
+                target.copy_(source)
+
+    def _prepared_tensor(self, entry: dict, weights: torch.Tensor, slot: int | None) -> torch.Tensor:
+        name = entry["runtime_name"]
+        key = self._nz_keys.get(name)
+        if key is not None and slot is not None:
+            nz = self._nz_slots[slot][key]
+            if key != "mlp.fc1" or not self._runtime.qbmm_swiglu:
+                nz._vdn_prepared_nz = True
+                return nz
+        value = self._block_tensor(entry, weights)
+        if name in self._transposed:
+            value = value.view(*value.shape[::-1]).t()
+            value._vdn_pretransposed_fc1 = True
+        if name.endswith(".w8_weight") and self._runtime is not None and self._runtime.weight_nz:
+            value._vdn_keep_nd = True
+        if key == "mlp.fc1" and slot is not None:
+            # Keep a logical [K,N] fallback for a rejected fused launch.
+            value._eagle_swiglu_weight_nz = self._nz_slots[slot][key]
+        return value
+
+    @contextmanager
+    def layer(self, index: int) -> Generator[nn.Module, None, None]:
+        with super().layer(index) as block, ExitStack() as scope:
+            if self._host_cache:
+                conv = self._short_convs.get(index)
+                if conv is not None:
+                    scope.enter_context(conv.frozen_frontend_scope(self._source))
+                if self._adaln_cache is not None:
+                    block.adaln_proj.streamed_weight_identity = self._source
+                    scope.callback(setattr, block.adaln_proj, "streamed_weight_identity", None)
+            yield block
 
     def _prepare_host_cache(self, budget: int) -> None:
         required = sum(block["bytes"] for block in self.blocks)
@@ -165,11 +269,17 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             for index, block in enumerate(self.blocks):
                 storage = torch.empty(block["bytes"] // 2, dtype=torch.bfloat16, device="cpu", pin_memory=True)
                 self._read_block(index, storage)
+                if os.getenv("VDN_PREFETCH_PRETRANSPOSE_FC1") == "1":
+                    self._transpose_host_fc1(block, storage)
                 pinned.append(storage)
         finally:
             if original_affinity is not None:
                 os.sched_setaffinity(0, original_affinity)
         self._host_cache = pinned
+        for index, block in enumerate(self.layers):
+            lookup = getattr(getattr(block, "attn", None), "short_conv_cache", None)
+            if lookup is not None and (conv := lookup(frozen=True)) is not None:
+                self._short_convs[index] = conv
 
     def _host_block(self, index: int, slot: int) -> torch.Tensor:
         if self._host_cache:
@@ -226,11 +336,20 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             self.park_device()
         finally:
             self._host_cache.clear()
+            self._transposed.clear()
+            self._source = object()
+            for conv in self._short_convs.values():
+                conv.clear_frontend_cache()
+            self._short_convs.clear()
+            if self._adaln_cache is not None:
+                self._adaln_cache.clear()
 
     def park_device(self) -> None:
         try:
             super().deactivate()
         finally:
+            self._nz_slots.clear()
+            self._nz_keys.clear()
             if self._read_executor is not None:
                 self._read_executor.shutdown(wait=True, cancel_futures=True)
                 self._read_executor = None
@@ -240,6 +359,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             return
         super().activate()
         try:
+            self._allocate_nz_slots()
             budget = int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0"))
             if budget and not self._host_cache:
                 self._prepare_host_cache(budget)
@@ -281,12 +401,12 @@ def install_ascend_vdn_offload(
     if device.type != "npu":
         raise ValueError("MiniMax-H3 VDN W8A8 streaming requires an Ascend device")
 
-    from .vdn_quantization import W8A8_PROJECTIONS, AscendW8A8Projection
+    from .vdn_quantization import AscendW8A8Projection, projection_names
 
     projections = {
         f"blocks.{index}.{path}": AscendW8A8Projection(block.get_submodule(path))
         for index, block in enumerate(model.blocks)
-        for path in W8A8_PROJECTIONS
+        for path in projection_names(block, config.extended_int8)
     }
 
     manifest, host_buffers = build_weight_manifest(model, checkpoint, base_transformer, config, projections, device)
