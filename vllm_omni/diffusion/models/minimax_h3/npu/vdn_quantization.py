@@ -9,6 +9,20 @@ W8A8_PROJECTIONS = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
 _FRACTAL_NZ = 29
 
 
+def quantize_projection(name, weight, arch):
+    """Keep native FC1 gate/up order and export QKV in projection order."""
+    import torch_npu
+
+    from ..minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+
+    if name.endswith(".attn.qkv_proj"):
+        weight = _reorder_grouped_qkv_to_qkv(
+            weight, num_query_groups=arch.num_attention_heads, heads_per_group=1, head_dim=arch.attention_head_dim
+        )
+    values, scales = torch_npu.npu_dynamic_quant(weight)
+    return values.T.contiguous().cpu(), scales.float().reshape(-1).cpu()
+
+
 class AscendW8A8Projection(nn.Module):
     """Consume a prepared [input, output] int8 matrix and one scale per output.
 
