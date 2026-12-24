@@ -37,7 +37,7 @@ import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import regex as re
 import torch
@@ -170,6 +170,8 @@ class AscendVDNOffloadConfig(BaseModel):
     fused_weights_dir: Path | None = None
     w8a8_weights_dir: Path | None = None
     cache_dir: Path | None = None
+    resident_int8: Annotated[bool, Field(strict=True)] = False
+    extended_int8: Annotated[bool, Field(strict=True)] = False
     num_slots: Annotated[int, Field(strict=True, ge=2, le=3)] = 3
 
     @field_validator("fused_weights_dir", "w8a8_weights_dir", "cache_dir")
@@ -185,6 +187,10 @@ class AscendVDNOffloadConfig(BaseModel):
             raise ValueError("Supply both fused_weights_dir and w8a8_weights_dir or omit both")
         if self.cache_dir is not None and self.fused_weights_dir is not None:
             raise ValueError("cache_dir is only used for automatic VDN weight preparation")
+        if self.resident_int8 and self.w8a8_weights_dir is not None:
+            raise ValueError("resident_int8 requires automatic checkpoint preparation")
+        if self.extended_int8 and self.w8a8_weights_dir is not None:
+            raise ValueError("extended_int8 requires automatic checkpoint preparation")
         return self
 
     @classmethod
@@ -457,6 +463,20 @@ class VDNCheckpoint:
 VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
 
 
+class VDNRuntimeConfig(BaseModel):
+    """Optional Ascend optimizations shared by resident and streamed blocks."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    reuse_activation_quant: bool = False
+    weight_nz: bool = False
+    qbmm_swiglu: bool = False
+    split_qkv_aux: bool = True
+    fused_linear_output: bool = False
+    verify_linear_output: bool = False
+    linear_output_rounding: Literal["fp32", "bf16"] = "fp32"
+
+
 def resolve_vdn_attention(
     od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any]
 ) -> Any | None:
@@ -475,6 +495,7 @@ def resolve_vdn_attention(
         arch(),
         linear_backend=linear,
         streaming=VDN_OFFLOAD in additional,
+        options=VDNRuntimeConfig.model_validate(additional.get("minimax_h3_vdn_runtime", {})),
         spec=_resolve_dit_attention_spec(od_config),
     )
 

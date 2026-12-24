@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.strategy import AttentionOperation
 
     from ..minimax_h3_blocks import MiniMaxH3AttentionBase, MiniMaxH3DiTArchConfig
-    from ..vdnh3 import VDNConfig
+    from ..vdnh3 import VDNConfig, VDNRuntimeConfig
 
 DEFAULT_INVERSE_ITERATIONS = 16
 
@@ -98,7 +98,13 @@ def _layer_factory(prefix: str, quant_config: QuantizationConfig | None) -> Call
 
 
 def build_vdn_attention(
-    config: VDNConfig, arch: MiniMaxH3DiTArchConfig, *, linear_backend: str | None, spec: Any, streaming: bool
+    config: VDNConfig,
+    arch: MiniMaxH3DiTArchConfig,
+    *,
+    linear_backend: str | None,
+    spec: Any,
+    streaming: bool,
+    options: VDNRuntimeConfig | None = None,
 ) -> type[MiniMaxH3AttentionBase]:
     """Bind the optional SD implementation once per DiT, keeping native NPU helpers independent."""
     from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
@@ -144,6 +150,15 @@ def build_vdn_attention(
         parallel=parallel if tp is not None or ulysses is not None else None,
     )
 
+    if options is not None:
+        if ulysses is not None and not options.split_qkv_aux:
+            parallel["split_qkv_aux"] = False
+        runtime.update(
+            options.model_dump(
+                include={"fused_linear_output", "verify_linear_output", "linear_output_rounding"}, exclude_defaults=True
+            )
+        )
+
     class NPUVDNAttention(vdn_attention, MiniMaxH3AttentionBase):
         """Build the H3 projections and SD hybrid directly at the original checkpoint paths."""
 
@@ -167,6 +182,7 @@ def build_vdn_attention(
                 k_norm=_norm(dim, eps=arch.qk_norm_eps),
                 out_proj=factory("row", heads * dim, arch.hidden_size, bias=False, name="out_proj"),
             )
+            self.vdn_runtime = options
             self._prefix = prefix
             self.qkv_proj = self._build_qkv(arch, quant_config, prefix)
             self.attention = attention_layer.build_attention(
@@ -234,6 +250,14 @@ def build_vdn_attention(
             _, backend, spec = self.attention.effective_attention()
             if backend is None or backend.get_name() != "VDNH3_ATTN" or not self._matches_window(spec):
                 raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
+            if self.vdn_runtime is not None and self.vdn_runtime.reuse_activation_quant:
+                from vllm_omni.quantization.activation_cache import reuse_dynamic_int8
+
+                with reuse_dynamic_int8(x, enabled=True):
+                    return self._forward_vdn(x, rope_table, vdn_window)
+            return self._forward_vdn(x, rope_table, vdn_window)
+
+        def _forward_vdn(self, x, rope_table, vdn_window):
             layout = dict(
                 used=vdn_window.used,
                 text_len=vdn_window.text_len,

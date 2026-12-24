@@ -20,9 +20,19 @@ W8A8_PROJECTIONS = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
 _FRACTAL_NZ = 29
 
 
+def projection_names(block: nn.Module, extended: bool):
+    yield from W8A8_PROJECTIONS
+    if extended:
+        for suffix in ("beta_proj", "output_gate.down", "output_gate.up"):
+            yield f"attn.vdn.linear_attention.{suffix}"
+        yield "attn.vdn.to_out_linear"
+        if block.attn.vdn.softmax_gate is not None:
+            yield "attn.vdn.softmax_gate.up"
+
+
 def quantize_projection(name, weight, arch):
     """Keep native FC1 gate/up order and export QKV in projection order."""
-    import torch_npu
+    from vllm_omni.quantization.activation_cache import quantize_npu_int8_weight
 
     from ..minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
 
@@ -30,8 +40,8 @@ def quantize_projection(name, weight, arch):
         weight = _reorder_grouped_qkv_to_qkv(
             weight, num_query_groups=arch.num_attention_heads, heads_per_group=1, head_dim=arch.attention_head_dim
         )
-    values, scales = torch_npu.npu_dynamic_quant(weight)
-    return values.T.contiguous().cpu(), scales.float().reshape(-1).cpu()
+    values, scales = quantize_npu_int8_weight(weight)
+    return values.cpu(), scales.cpu()
 
 
 class AscendW8A8Projection(nn.Module):
@@ -43,8 +53,9 @@ class AscendW8A8Projection(nn.Module):
 
     def __init__(self, linear: nn.Module) -> None:
         super().__init__()
-        if linear.bias is not None or linear.tp_size != 1 or not linear.weight.is_meta:
-            raise ValueError("Streamed W8A8 requires a bias-free TP1 projection on meta")
+        if getattr(linear, "tp_size", 1) != 1 or not linear.weight.is_meta:
+            raise ValueError("Streamed W8A8 requires a TP1 projection on meta")
+        self.bias = linear.bias
         rows, columns = linear.weight.shape
         self.register_buffer("w8_weight", torch.empty(columns, rows, dtype=torch.int8, device="meta"))
         self.register_buffer("w8_scale", torch.empty(rows, dtype=torch.float32, device="meta"))
@@ -52,8 +63,14 @@ class AscendW8A8Projection(nn.Module):
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         import torch_npu
 
-        values, scales = torch_npu.npu_dynamic_quant(x)
-        weight = torch_npu.npu_format_cast(self.w8_weight, _FRACTAL_NZ)
+        from vllm_omni.quantization.activation_cache import dynamic_int8_activation
+
+        values, scales = dynamic_int8_activation(x, torch_npu.npu_dynamic_quant)
+        weight = self.w8_weight
+        if getattr(weight, "_vdn_keep_nd", False):
+            weight = weight.contiguous()
+        elif not getattr(weight, "_vdn_prepared_nz", False):
+            weight = torch_npu.npu_format_cast(weight.contiguous(), _FRACTAL_NZ)
         result = torch_npu.npu_quant_matmul(
             values,
             weight,
@@ -61,7 +78,51 @@ class AscendW8A8Projection(nn.Module):
             pertoken_scale=scales,
             output_dtype=x.dtype,
         )
-        return result, None
+        if self.bias is not None:
+            result = result + self.bias
+        return result.reshape(*x.shape[:-1], self.w8_weight.shape[-1]), None
+
+
+def prepare_resident_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Convert only final INT8 matrices, once per checkpoint load."""
+    from mindiesd.layers.weight_layout import ensure_nz_weight, nz_weights_available
+
+    if not nz_weights_available(weight.device):
+        return weight
+    try:
+        return ensure_nz_weight(weight)
+    except (RuntimeError, TypeError) as error:
+        logger.warning_once("Keeping resident INT8 weight in ND: %s", error)
+        return weight
+
+
+def try_qbmm_swiglu(linear: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    """Return the eligible TP1 fc1 + SwiGLU result, or request the normal MLP path."""
+    if x.device.type != "npu" or x.dtype != torch.bfloat16:
+        return None
+
+    import torch_npu
+    from mindiesd.layers.eagle_ffn_linear import try_int8_swiglu
+    from vllm_omni.quantization.activation_cache import dynamic_int8_activation
+
+    if isinstance(linear, AscendW8A8Projection):
+        weight, scale = linear.w8_weight, linear.w8_scale
+    else:
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
+
+        if (
+            getattr(linear, "tp_size", None) != 1
+            or getattr(linear, "bias", None) is not None
+            or not isinstance(getattr(linear, "quant_method", None), NPUInt8LinearMethod)
+        ):
+            return None
+        weight, scale = linear.weight, linear.weight_scale
+    nz_weight = getattr(weight, "_eagle_swiglu_weight_nz", None)
+    return try_int8_swiglu(
+        x, weight, scale, nz_weight=nz_weight,
+        pretransposed=getattr(weight, "_vdn_pretransposed_fc1", False),
+        quantize=lambda tensor: dynamic_int8_activation(tensor, torch_npu.npu_dynamic_quant),
+    )
 
 
 def _write_overlay(destination, base, checkpoint, arch, projections, device, names):
@@ -78,7 +139,7 @@ def _write_overlay(destination, base, checkpoint, arch, projections, device, nam
         tensors = {}
         for name in names:
             with safe_open(base[name]["shard"], framework="pt", device="cpu") as source:
-                weight = checkpoint._fuse(name, source.get_tensor(name).to(device))
+                weight = checkpoint._fuse(name, source.get_tensor(base[name]["source_name"]).to(device))
             key = name.removesuffix(".weight")
             if key in projections:
                 values, scales = quantize_projection(key, weight, arch)

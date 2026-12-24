@@ -126,6 +126,8 @@ class ExactProjectionCache:
         module: nn.Module,
         embedding: torch.Tensor,
         compute: Callable[[], torch.Tensor],
+        *,
+        stable_signature: tuple[Any, ...] | None = None,
     ) -> torch.Tensor:
         if (
             torch.is_grad_enabled()
@@ -138,7 +140,7 @@ class ExactProjectionCache:
         key = self._key, name, self._numerical_settings(embedding.device.type)
         signature: tuple[Any, ...] | None
         try:
-            signature = self._signature(module)
+            signature = self._signature(module) if stable_signature is None else stable_signature
             if self._has_forward_hooks(module):
                 # A linear hook may mutate weights or transform the output;
                 # executing it only on misses would change its semantics.

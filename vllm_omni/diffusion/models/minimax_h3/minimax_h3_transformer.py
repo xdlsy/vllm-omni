@@ -10,6 +10,7 @@ layout.
 from __future__ import annotations
 
 import math
+import os
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -1053,8 +1054,10 @@ class MiniMaxH3DiTModel(nn.Module):
                     "and host_weight_runtime_mode='disabled'"
                 )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
+        if vdn_offload and int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0")) <= 0:
+            enabled = False
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
-            max_bytes=cache_mb * 1024**2 if enabled and not vdn_offload else 0,
+            max_bytes=cache_mb * 1024**2 if enabled else 0,
             offload_weights=offload_adaln,
             online_checkpoint=online_adaln,
         )

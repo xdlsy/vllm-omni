@@ -46,6 +46,7 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization._copy_missing_attrs import (
     copy_missing_attrs as _copy_missing_attrs,
 )
+from vllm_omni.quantization.activation_cache import dynamic_int8_activation, quantize_npu_int8_weight
 
 if current_omni_platform.is_npu():
     import torch_npu
@@ -555,7 +556,9 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
             layer.weight.data = layer.weight.data.contiguous()
             layer.weight_scale.data = layer.weight_scale.data.flatten().to(torch.float32).contiguous()
         else:
-            layer.weight.data = layer.weight.data.t().contiguous()
+            weight = layer.weight.data.t().contiguous()
+            transform = getattr(layer, "int8_weight_transform", None)
+            layer.weight.data = transform(weight) if transform is not None else weight
             layer.weight_scale.data = layer.weight_scale.data.squeeze()
         layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
@@ -568,8 +571,8 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         ori_shape = x.shape
         ori_dtype = x.dtype
 
-        x = x.reshape(-1, ori_shape[-1])
         if self._is_310p:
+            x = x.reshape(-1, ori_shape[-1])
             self._validate_310p_fp16(ori_dtype)
             output = torch_npu.npu_quant_matmul_dequant(
                 x.contiguous(),
@@ -582,7 +585,7 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
                 output = output + bias.to(ori_dtype)
             return output.to(ori_dtype).reshape(*ori_shape[:-1], -1)
 
-        quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
+        quantized_x, pertoken_scale = dynamic_int8_activation(x, torch_npu.npu_dynamic_quant)
 
         output = torch_npu.npu_quant_matmul(
             quantized_x,
@@ -664,13 +667,15 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
             initialize_single_dummy_weight(layer.weight)
 
         weight = layer.weight
-        qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
-
         if self._is_310p:
+            qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
             qweight = qweight.contiguous()
             weight_scale = weight_scale.flatten().to(torch.float32).contiguous()
         else:
-            qweight = qweight.t().contiguous()
+            qweight, weight_scale = quantize_npu_int8_weight(weight)
+            transform = getattr(layer, "int8_weight_transform", None)
+            if transform is not None:
+                qweight = transform(qweight)
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)

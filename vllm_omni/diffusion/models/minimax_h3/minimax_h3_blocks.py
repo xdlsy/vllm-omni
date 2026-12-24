@@ -659,6 +659,8 @@ class MiniMaxH3Attention(MiniMaxH3AttentionBase):
 
 
 class MiniMaxH3MLP(nn.Module):
+    qbmm_swiglu_enabled: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -690,11 +692,17 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
-            hidden = fc1_swiglu(x, self.fc1.weight)
-        else:
-            hidden, _ = self.fc1(x)
-            hidden = self.act_fn(hidden)
+        hidden = None
+        if self.qbmm_swiglu_enabled and not isinstance(self.fc1, BaseLayerWithLoRA):
+            from .npu.vdn_quantization import try_qbmm_swiglu
+
+            hidden = try_qbmm_swiglu(self.fc1, x)
+        if hidden is None:
+            if self._fuse_fc1_swiglu(x):
+                hidden = fc1_swiglu(x, self.fc1.weight)
+            else:
+                hidden, _ = self.fc1(x)
+                hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
 
@@ -741,6 +749,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
+        self.streamed_weight_identity: object | None = None
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
@@ -835,10 +844,14 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._prepare_weight_stager(t_emb.device)
             return self._project_many((t_emb,))[0]
 
-        return (
-            project()
-            if self._adaln_cache is None
-            else self._adaln_cache.project(self._cache_name, self.linear, t_emb, project)
+        if self._adaln_cache is None:
+            return project()
+        if self.streamed_weight_identity is None:
+            return self._adaln_cache.project(self._cache_name, self.linear, t_emb, project)
+        # Pinned weights keep their identity across device slot rotations.
+        return self._adaln_cache.project(
+            self._cache_name, self.linear, t_emb, project,
+            stable_signature=(self.streamed_weight_identity, id(self.linear), t_emb.device, t_emb.dtype),
         )
 
     @torch.compiler.disable
@@ -901,6 +914,15 @@ class MiniMaxH3DiTBlock(nn.Module):
             quant_config,
             prefix=f"{prefix}.mlp",
         )
+        runtime = getattr(self.attn, "vdn_runtime", None)
+        if runtime is not None:
+            self.mlp.qbmm_swiglu_enabled = runtime.qbmm_swiglu
+            if runtime.weight_nz and quant_config is not None:
+                from .npu.vdn_quantization import W8A8_PROJECTIONS, prepare_resident_weight
+
+                for path in W8A8_PROJECTIONS:
+                    if path != "mlp.fc1" or not runtime.qbmm_swiglu:
+                        self.get_submodule(path).int8_weight_transform = prepare_resident_weight
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,
