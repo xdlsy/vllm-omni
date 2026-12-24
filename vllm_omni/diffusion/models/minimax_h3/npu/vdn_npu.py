@@ -254,7 +254,7 @@ def build_vdn_attention(
             _, backend, spec = self.attention.effective_attention()
             if backend is None or backend.get_name() != "VDNH3_ATTN" or not self._matches_window(spec):
                 raise ValueError(f"{self._prefix} delegates VDN to MindIE-SD only for its configured VDNH3_ATTN window")
-            if options is not None and options.reuse_activation_quant:
+            if self.vdn_runtime is not None and self.vdn_runtime.reuse_activation_quant:
                 from vllm_omni.quantization.activation_cache import reuse_dynamic_int8
 
                 with reuse_dynamic_int8(x, enabled=True):

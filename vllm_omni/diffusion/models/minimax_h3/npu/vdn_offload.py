@@ -100,7 +100,7 @@ def build_weight_manifest(
             entry["buffer_offset"] = offset
             block["parameters"].append(entry)
             block["bytes"] = offset + entry["bytes"]
-        elif entry["buffer"]:
+        elif entry["buffer"] and name not in quantized_buffers:
             host_buffers[name] = _read_host_buffer(tensor, source)
         else:
             resident.append(entry)
@@ -408,6 +408,13 @@ def install_ascend_vdn_offload(
         for index, block in enumerate(model.blocks)
         for path in projection_names(block, config.extended_int8)
     }
+
+    if config.resident_int8:
+        paths = ["condition_proj"]
+        for index, block in enumerate(model.token_refiner.blocks):
+            paths.extend(f"token_refiner.blocks.{index}.{path}" for path in projection_names(block, False))
+        for path in paths:
+            projections[path] = AscendW8A8Projection(model.get_submodule(path))
 
     manifest, host_buffers = build_weight_manifest(model, checkpoint, base_transformer, config, projections, device)
     for name, projection in projections.items():

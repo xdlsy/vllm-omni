@@ -170,6 +170,7 @@ class AscendVDNOffloadConfig(BaseModel):
     fused_weights_dir: Path | None = None
     w8a8_weights_dir: Path | None = None
     cache_dir: Path | None = None
+    resident_int8: Annotated[bool, Field(strict=True)] = False
     extended_int8: Annotated[bool, Field(strict=True)] = False
     num_slots: Annotated[int, Field(strict=True, ge=2, le=3)] = 3
 
@@ -186,6 +187,8 @@ class AscendVDNOffloadConfig(BaseModel):
             raise ValueError("Supply both fused_weights_dir and w8a8_weights_dir or omit both")
         if self.cache_dir is not None and self.fused_weights_dir is not None:
             raise ValueError("cache_dir is only used for automatic VDN weight preparation")
+        if self.resident_int8 and self.w8a8_weights_dir is not None:
+            raise ValueError("resident_int8 requires automatic checkpoint preparation")
         if self.extended_int8 and self.w8a8_weights_dir is not None:
             raise ValueError("extended_int8 requires automatic checkpoint preparation")
         return self

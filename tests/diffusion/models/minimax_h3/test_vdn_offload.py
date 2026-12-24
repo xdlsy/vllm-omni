@@ -502,3 +502,10 @@ def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypat
         assert torch.equal(reloaded, linear(time))
         assert not torch.equal(reloaded, cached)
         assert cache.misses == 2
+
+
+def test_resident_int8_is_opt_in_and_requires_automatic_overlay(tmp_path):
+    assert not AscendVDNOffloadConfig().resident_int8
+    assert AscendVDNOffloadConfig(cache_dir=tmp_path, resident_int8=True).resident_int8
+    with pytest.raises(ValueError, match="resident_int8"):
+        AscendVDNOffloadConfig(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, resident_int8=True)
