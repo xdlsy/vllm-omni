@@ -15,7 +15,7 @@ from vllm_omni.diffusion.models.minimax_h3.offload_manifest import (
     read_weight_shard,
     read_weight_sources,
 )
-from vllm_omni.diffusion.models.minimax_h3.vdn_offload import AscendVDNOffloadConfig
+from vllm_omni.diffusion.models.minimax_h3.vdnh3 import AscendVDNOffloadConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -65,7 +65,7 @@ def test_staged_projection_preserves_output_channels(projection, monkeypatch):
 
 
 def test_file_backed_hooks_unwind_on_failed_block():
-    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import attach_offload
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_offload import attach_offload
 
     class Block(nn.Module):
         def forward(self, value, *, fail):
@@ -107,7 +107,7 @@ def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
     import os
     from threading import get_ident
 
-    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import VDNBlockOffloader
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_offload import VDNBlockOffloader
 
     original = getattr(os, "preadv", None)
     model = nn.Module()
@@ -188,7 +188,7 @@ def test_cached_overlay(tmp_path, monkeypatch):
     from safetensors.torch import load_file, save_file
 
     from vllm_omni.diffusion.models.minimax_h3 import vdnh3
-    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import _cached_overlay
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import _cached_overlay
     from vllm_omni.diffusion.models.minimax_h3.vdnh3 import VDNCheckpoint
 
     monkeypatch.setattr(vdnh3.current_omni_platform, "get_torch_device", lambda: torch.device("cpu"))

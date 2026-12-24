@@ -24,22 +24,25 @@ describes the attention window and provider choices.
     Set `MODEL_DIR` to the root containing `model_index.json` and `Ref2VA/`.
     Set `VDN_ADAPTER_DIR` to the `stage-dmd-step-250` directory from
     [OpenVDN](https://huggingface.co/OpenVDN/vdn-minimax-h3).
-- Separate `FUSED_DIR` and `W8A8_DIR` directories for the prepared BF16
-    and INT8 overlays from the same model and adapter. Use absolute paths.
+- A writable cache directory shared by the workers. Allow space for
+    one set of overlays per checkpoint and adapter revision.
 
-## Check the prepared weights
+## Prepare weights
 
-Prepare the overlays outside vLLM-Omni before starting the server.
-Use the Ref2VA transformer and the selected VDN adapter to generate the
-fused BF16 weights in `FUSED_DIR`. Derive the W8A8 weights in `W8A8_DIR`
-from those same fused weights. Both directories must be readable by every
-worker.
+On first use, one worker fuses the adapters and quantizes the four DiT
+projections per block. Other workers wait for the completed cache and reuse
+it. Subsequent starts with the same sources reuse those files. By default
+they live under `$VLLM_CACHE_ROOT/minimax_h3_vdn`. Set `cache_dir` to an
+absolute path in `minimax_h3_ascend_vdn_offload` to override the location.
+
+To use existing overlays instead, supply both `fused_weights_dir` and
+`w8a8_weights_dir` as absolute paths and omit `cache_dir`. Both directories
+must come from the same Ref2VA checkpoint and VDN adapter.
 
 ## Start the server
 
-Set `API_PORT` to an available port. Use `--additional-config` to select the
-prepared overlays. `num_slots` accepts 2 or 3 and defaults to 3. Every rank
-must be able to read the checkpoint and overlays.
+Set `API_PORT` to an available port. The example uses automatic preparation.
+`num_slots` accepts 2 or 3 and defaults to 3.
 
 Use the same FLA-NPU frontend and operator revision on all ranks.
 
@@ -50,21 +53,10 @@ validates window settings. This streaming configuration requires FLA-NPU.
 See the [VDN-H3 backend guide](attention_backends/vdnh3_attn.md#mindie-sd-execution).
 
 ```bash
-additional_config="$(python - "$FUSED_DIR" "$W8A8_DIR" <<'PY'
-import json
-import sys
-
-fused, w8a8 = sys.argv[1:]
-print(json.dumps({
-    "minimax_h3_vdn_mindiesd": "fla_npu",
-    "minimax_h3_ascend_vdn_offload": {
-        "fused_weights_dir": fused,
-        "w8a8_weights_dir": w8a8,
-        "num_slots": 3,
-    }
-}))
-PY
-)"
+additional_config='{
+  "minimax_h3_vdn_mindiesd": "fla_npu",
+  "minimax_h3_ascend_vdn_offload": {"num_slots": 3}
+}'
 
 VLLM_WORKER_MULTIPROC_METHOD=spawn \
 vllm serve "$MODEL_DIR" --omni --host 127.0.0.1 --port "$API_PORT" \

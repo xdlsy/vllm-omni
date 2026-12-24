@@ -37,11 +37,12 @@ import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import regex as re
 import torch
 import torch.nn.functional as F
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from safetensors import safe_open
 from torch import nn
 from vllm.distributed import get_tensor_model_parallel_world_size
@@ -57,7 +58,6 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
-from .vdn_offload import VDN_OFFLOAD, AscendVDNOffloadConfig
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -157,6 +157,62 @@ def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
         local = Path(hf_api().snapshot_download(repo_id=path, allow_patterns=patterns, local_files_only=True))
     nested = local / VDN_CHECKPOINT
     return nested if (nested / "model_spec.json").is_file() else local
+
+
+VDN_OFFLOAD = "minimax_h3_ascend_vdn_offload"
+
+
+class AscendVDNOffloadConfig(BaseModel):
+    """Cache overlays under VLLM_CACHE_ROOT by default, or supply both prepared directories."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fused_weights_dir: Path | None = None
+    w8a8_weights_dir: Path | None = None
+    cache_dir: Path | None = None
+    num_slots: Annotated[int, Field(strict=True, ge=2, le=3)] = 3
+
+    @field_validator("fused_weights_dir", "w8a8_weights_dir", "cache_dir")
+    @classmethod
+    def validate_absolute_path(cls, path: Path | None) -> Path | None:
+        if path is not None and not path.is_absolute():
+            raise ValueError("Weight directories must be absolute paths")
+        return path
+
+    @model_validator(mode="after")
+    def check_sources(self):
+        if (self.fused_weights_dir is None) != (self.w8a8_weights_dir is None):
+            raise ValueError("Supply both fused_weights_dir and w8a8_weights_dir or omit both")
+        if self.cache_dir is not None and self.fused_weights_dir is not None:
+            raise ValueError("cache_dir is only used for automatic VDN weight preparation")
+        return self
+
+    @classmethod
+    def from_additional_config(cls, config: Mapping[str, object] | None) -> "AscendVDNOffloadConfig | None":
+        return cls.model_validate(config[VDN_OFFLOAD]) if config and VDN_OFFLOAD in config else None
+
+    def check_execution(self, config: OmniDiffusionConfig, *, native_ref2va: bool, dit_offloaded: bool) -> None:
+        parallel = config.parallel_config
+        degrees = (parallel.ulysses_degree, parallel.ring_degree, parallel.allgather_degree)
+        if not native_ref2va or parallel.tensor_parallel_size != 1 or degrees != (8, 1, 1):
+            raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+        if (
+            parallel.ulysses_mode != "strict"
+            or parallel.ulysses_a2a_backend == "copy_engine"
+            or parallel.ulysses_overlap_chunks
+        ):
+            raise ValueError("Ascend VDN weight streaming requires strict Ulysses with unchunked HCCL all-to-all")
+        if not config.enforce_eager or config.step_execution or config.streaming_output:
+            raise ValueError("Ascend VDN weight streaming requires eager, non-streaming full-request execution")
+        if (
+            dit_offloaded
+            or config.additional_config.get("minimax_h3_file_backed_offload")
+            or parallel.use_hsdp
+            or config.host_weight_runtime_mode != "disabled"
+            or config.weight_transfer_config is not None
+            or config.weight_sharing is not None
+        ):
+            raise ValueError("Ascend VDN weight streaming cannot be combined with another DiT weight owner")
 
 
 class VDNCheckpoint:

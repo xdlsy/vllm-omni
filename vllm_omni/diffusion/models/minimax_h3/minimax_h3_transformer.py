@@ -66,8 +66,7 @@ from .minimax_h3_blocks import (
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
-from .vdn_offload import VDN_OFFLOAD
-from .vdnh3 import VDNConfig
+from .vdnh3 import VDN_OFFLOAD, VDNConfig
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import (

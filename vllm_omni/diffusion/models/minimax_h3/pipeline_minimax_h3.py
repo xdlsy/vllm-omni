@@ -244,8 +244,7 @@ from .vae import (
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
-from .vdn_offload import VDN_OFFLOAD, AscendVDNOffloadConfig
-from .vdnh3 import VDNCheckpoint, resolve_vdn_attention
+from .vdnh3 import VDN_OFFLOAD, AscendVDNOffloadConfig, VDNCheckpoint, resolve_vdn_attention
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -1710,7 +1709,7 @@ class MiniMaxH3Pipeline(
                 self.transformer.vdn_config = self._vdn.config
 
             if self._ascend_vdn_offload is not None:
-                from .vdn_offload import install_ascend_vdn_offload
+                from .npu.vdn_offload import install_ascend_vdn_offload
 
                 with torch.device("cpu"):
                     names, self._file_backed_dit = install_ascend_vdn_offload(

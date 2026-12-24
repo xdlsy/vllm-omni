@@ -98,7 +98,7 @@ projection, checkpoint names and process groups. Other platforms keep
 their native branch unless the SDK is explicitly selected.
 
 Use BF16 on Ascend. Keep the DiT resident with sequence parallelism disabled
-or use the prepared Ref2VA overlays with TP1 and strict Ulysses SP8.
+or stream automatically cached or prebuilt Ref2VA overlays with TP1 and strict Ulysses SP8.
 The latter configuration requires FLA-NPU. The FP8 and rank-local DLO
 examples in this guide apply to the native FL2VA path.
 
