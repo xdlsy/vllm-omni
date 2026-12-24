@@ -90,6 +90,18 @@ def cpu_offloader(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.cpu
+def test_prefetch_applies_weight_layout_before_binding(cpu_offloader, monkeypatch):
+    def convert(entry, weight):
+        weight.add_(10)
+
+    monkeypatch.setattr(cpu_offloader, "_convert_weight_layout", convert, raising=False)
+    with cpu_offloader.run():
+        for index in range(len(cpu_offloader.blocks)):
+            with cpu_offloader.layer(index) as layer:
+                assert torch.all(layer.weight == index + 11)
+
+
+@pytest.mark.cpu
 def test_tiered_cache_reuses_only_ready_weights(cpu_offloader, monkeypatch):
     offloader = cpu_offloader
     n = offloader.max_bytes
