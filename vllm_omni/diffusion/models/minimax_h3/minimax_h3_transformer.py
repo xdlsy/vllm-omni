@@ -65,7 +65,7 @@ from .minimax_h3_blocks import (
     _ring_sequence_parallel_is_active,
 )
 from .reference_isolation import reference_isolation_enabled
-from .vdnh3 import VDNConfig
+from .vdnh3 import VDN_OFFLOAD, VDNConfig
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import (
@@ -970,9 +970,12 @@ class MiniMaxH3DiTModel(nn.Module):
             raise ValueError("minimax_h3_adaln_cache_mb must be a nonnegative integer")
         cache_active = enabled and cache_mb > 0
         offload = resolve_offload(od_config)
-        file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
+        additional_config = getattr(od_config, "additional_config", None) or {}
+        file_backed = additional_config.get("minimax_h3_file_backed_offload")
+        vdn_offload = VDN_OFFLOAD in additional_config
         conflicting_offload = (
             file_backed is True
+            or vdn_offload
             or (offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT))
             or getattr(od_config.parallel_config, "use_hsdp", False)
         )
@@ -1050,7 +1053,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
-            max_bytes=cache_mb * 1024**2 if enabled else 0,
+            max_bytes=cache_mb * 1024**2 if enabled and not vdn_offload else 0,
             offload_weights=offload_adaln,
             online_checkpoint=online_adaln,
         )
@@ -1255,7 +1258,17 @@ class MiniMaxH3DiTModel(nn.Module):
     def _vdn_window(self, layout: VideoTokenLayout | None, *, text_len: int, num_requests: int) -> VDNLayout:
         if num_requests != 1 or layout is None or layout.used_len is None:
             raise ValueError("VDN-H3 attention needs one packed request with its video layout per forward")
-        target = next(span for span in reversed(layout.video_spans) if span.role == "target")
+        spans = layout.video_spans
+        if not spans or spans[-1].role != "target" or any(span.role != "reference" for span in spans[:-1]):
+            raise ValueError("VDN-H3 needs exactly one target video after its references")
+        previous_end = text_len
+        for span in spans:
+            if min(span.latent_grid) <= 0 or span.start < previous_end:
+                raise ValueError("VDN-H3 video spans must be positive, ordered and non-overlapping")
+            previous_end = span.start + span.length
+        if previous_end != layout.used_len:
+            raise ValueError("VDN-H3 target video must end at the last used row")
+        target = spans[-1]
         return self.vdn_config.window(
             used=layout.used_len, text_len=text_len, video_start=target.start, grid=target.latent_grid
         )
@@ -2069,6 +2082,15 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None and self.adaln_cache.max_bytes > 0:
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
+
+        if vdn_window is not None and hidden.shape[0] != seq_len:
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            global_rope = block_rope.new_empty((seq_len, block_rope.shape[1]))
+            torch.distributed.all_gather_into_tensor(
+                global_rope, block_rope.contiguous(), group=get_sp_group().ulysses_group
+            )
+            block_rope = global_rope
 
         last_block = len(self.blocks) - 1
         handover = {}
