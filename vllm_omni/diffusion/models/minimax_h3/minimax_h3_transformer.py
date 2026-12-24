@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_left
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -58,6 +58,7 @@ from .minimax_h3_blocks import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3AdalnProj,
     MiniMaxH3Attention,
+    MiniMaxH3AttentionBase,
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTBlock,
     MiniMaxH3MLP,
@@ -928,7 +929,7 @@ class MiniMaxH3DiTModel(nn.Module):
         quant_config: QuantizationConfig | None = None,
         *,
         diffusers_weights: bool | None = None,
-        attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        attention_cls: Callable[..., MiniMaxH3AttentionBase] = MiniMaxH3Attention,
         attention_component: str = "transformer",
     ) -> None:
         super().__init__()
