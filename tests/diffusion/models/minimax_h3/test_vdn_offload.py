@@ -9,9 +9,13 @@ import pytest
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.models.minimax_h3.vdn_offload import AscendVDNOffloadConfig
 from vllm_omni.diffusion.models.minimax_h3.file_backed_offload import FileBackedBlockOffloader
-from vllm_omni.diffusion.models.minimax_h3.offload_manifest import make_tensor_entry, read_weight_sources
+from vllm_omni.diffusion.models.minimax_h3.offload_manifest import (
+    make_tensor_entry,
+    read_weight_shard,
+    read_weight_sources,
+)
+from vllm_omni.diffusion.models.minimax_h3.vdnh3 import AscendVDNOffloadConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -61,7 +65,7 @@ def test_staged_projection_preserves_output_channels(projection, monkeypatch):
 
 
 def test_file_backed_hooks_unwind_on_failed_block():
-    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import attach_offload
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_offload import attach_offload
 
     class Block(nn.Module):
         def forward(self, value, *, fail):
@@ -103,7 +107,7 @@ def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
     import os
     from threading import get_ident
 
-    from vllm_omni.diffusion.models.minimax_h3.vdn_offload import VDNBlockOffloader
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_offload import VDNBlockOffloader
 
     original = getattr(os, "preadv", None)
     model = nn.Module()
@@ -164,9 +168,77 @@ def test_invalid_slots(tmp_path, slots):
         AscendVDNOffloadConfig(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, num_slots=slots)
 
 
-def test_unknown_option(tmp_path):
+def test_unknown_option():
     with pytest.raises(ValueError, match="extra_forbidden"):
-        AscendVDNOffloadConfig.model_validate(dict(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, unknown=False))
+        AscendVDNOffloadConfig(unknown=False)
+
+
+def test_overlay_source_options(tmp_path):
+    assert AscendVDNOffloadConfig().cache_dir is None
+    with pytest.raises(ValueError, match="both"):
+        AscendVDNOffloadConfig(fused_weights_dir=tmp_path)
+    with pytest.raises(ValueError, match="cache_dir"):
+        AscendVDNOffloadConfig(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, cache_dir=tmp_path)
+
+
+def test_cached_overlay(tmp_path, monkeypatch):
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    from safetensors.torch import load_file, save_file
+
+    from vllm_omni.diffusion.models.minimax_h3 import vdnh3
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import _cached_overlay
+    from vllm_omni.diffusion.models.minimax_h3.vdnh3 import VDNCheckpoint
+
+    monkeypatch.setattr(vdnh3.current_omni_platform, "get_torch_device", lambda: torch.device("cpu"))
+    qkv = "blocks.0.attn.qkv_proj"
+    other = "blocks.0.extra.weight"
+    raw = torch.arange(18, dtype=torch.bfloat16).view(6, 3)
+    weights = {f"{qkv}.weight": raw, other: raw.clone()}
+    save_file(weights, tmp_path / "base.safetensors")
+    base, _ = read_weight_shard(tmp_path / "base.safetensors")
+    checkpoint = VDNCheckpoint.__new__(VDNCheckpoint)
+    checkpoint.root = tmp_path
+    checkpoint._branch_file = tmp_path / "branch.safetensors"
+    checkpoint._head_dim = 1
+    checkpoint._fused = set()
+    checkpoint._loras = {k: [("full", torch.ones(1, 3), torch.ones(6, 1), 1.0)] for k in weights}
+    arch = SimpleNamespace(num_attention_heads=2, attention_head_dim=1)
+    cache = tmp_path / "cache"
+    calls = []
+
+    def quantize(x):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("interrupted")
+        return x.to(torch.int8), x[:, 0].float()
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=quantize))
+
+    def prepare():
+        return _cached_overlay(cache, base, checkpoint, arch, {qkv}, torch.device("cpu"))[0]
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        prepare()
+    assert not list(cache.glob("*/model.safetensors.index.json"))
+    with ThreadPoolExecutor(2) as pool:
+        first, second = list(pool.map(lambda _: prepare(), range(2)))
+    assert first == second == prepare() and len(calls) == 2
+    saved = load_file(first[other]["shard"])
+    expected = (raw + 1)[[0, 3, 1, 4, 2, 5]]
+    assert torch.equal(saved[other], raw + 1)
+    assert torch.equal(saved[f"{qkv}.w8_weight"], expected.T.to(torch.int8))
+    assert torch.equal(saved[f"{qkv}.w8_scale"], expected[:, 0].float())
+    assert f"{qkv}.weight" not in saved
+    save_file({k: v + 2 for k, v in weights.items()}, tmp_path / "new.safetensors")
+    (tmp_path / "new.safetensors").replace(tmp_path / "base.safetensors")
+    assert prepare() != first and len(calls) == 3
+    adapter = tmp_path / "adapters" / "test"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_spec.json").write_text("{}", encoding="utf-8")
+    prepare()
+    assert len(calls) == 4
 
 
 def test_weight_sources_validate_offsets_and_filter_unindexed_tensors(tmp_path):
