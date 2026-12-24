@@ -69,7 +69,7 @@ def build_weight_manifest(
     if config.fused_weights_dir is None:
         from .vdn_quantization import _cached_overlay
 
-        overlay, shards = _cached_overlay(config.cache_dir, base, checkpoint, model.arch, projections, device)
+        overlay, shards = _cached_overlay(config.cache_dir, base | branch, checkpoint, model.arch, projections, device)
         # Quantized projections consume the fused values directly, without a second BF16 copy.
         remaining = targets - {f"{name}.weight" for name in projections}
         _check_keys("Cached VDN", overlay, remaining | quantized_buffers.keys())
@@ -281,12 +281,12 @@ def install_ascend_vdn_offload(
     if device.type != "npu":
         raise ValueError("MiniMax-H3 VDN W8A8 streaming requires an Ascend device")
 
-    from .vdn_quantization import W8A8_PROJECTIONS, AscendW8A8Projection
+    from .vdn_quantization import AscendW8A8Projection, projection_names
 
     projections = {
         f"blocks.{index}.{path}": AscendW8A8Projection(block.get_submodule(path))
         for index, block in enumerate(model.blocks)
-        for path in W8A8_PROJECTIONS
+        for path in projection_names(block, config.extended_int8)
     }
 
     manifest, host_buffers = build_weight_manifest(model, checkpoint, base_transformer, config, projections, device)

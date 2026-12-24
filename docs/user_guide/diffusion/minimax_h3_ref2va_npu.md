@@ -105,3 +105,20 @@ releases device slots, and full offloader deactivation releases the host weights
 On Linux, `VDN_PREFETCH_CPU_SETS` optionally specifies one inclusive CPU range per local device
 (e.g. `0-15,16-31` for two devices). Cache allocation temporarily uses the intersection of that
 range with the current CPU affinity.
+
+### Optional VDN projection optimizations
+
+Set the following fields in `additional_config.minimax_h3_vdn_runtime`. All are disabled by default.
+
+- `weight_nz` prepares eligible resident INT8 matrices in FRACTAL_NZ when the checkpoint loads.
+- `qbmm_swiglu` lets MindIE-SD dispatch the TP1 INT8 FC1 and SwiGLU fusion.
+  Unsupported inputs use the normal MLP. FC2 runs in either case.
+- `reuse_activation_quant` shares dynamic INT8 quantization only between projections of the
+  same read-only input during one attention call. It does not quantize additional weights.
+- `fused_linear_output` and `verify_linear_output` control the SDK output kernel and its comparison
+  with the reference. `linear_output_rounding` defaults to `fp32` and also accepts `bf16`.
+  `split_qkv_aux` defaults to true. Set it to false to combine the two forward exchanges.
+
+To quantize the VDN branch projections in addition to the four base projections, set
+`extended_int8` in `minimax_h3_ascend_vdn_offload`. This requires automatic weight preparation.
+It uses a separate cache key and can change model quality. Keep it off for existing offline overlays.

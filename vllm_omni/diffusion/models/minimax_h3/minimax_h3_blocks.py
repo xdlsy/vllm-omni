@@ -659,6 +659,8 @@ class MiniMaxH3Attention(MiniMaxH3AttentionBase):
 
 
 class MiniMaxH3MLP(nn.Module):
+    qbmm_swiglu_enabled: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -690,11 +692,17 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
-            hidden = fc1_swiglu(x, self.fc1.weight)
-        else:
-            hidden, _ = self.fc1(x)
-            hidden = self.act_fn(hidden)
+        hidden = None
+        if self.qbmm_swiglu_enabled and not isinstance(self.fc1, BaseLayerWithLoRA):
+            from .npu.vdn_quantization import try_qbmm_swiglu
+
+            hidden = try_qbmm_swiglu(self.fc1, x)
+        if hidden is None:
+            if self._fuse_fc1_swiglu(x):
+                hidden = fc1_swiglu(x, self.fc1.weight)
+            else:
+                hidden, _ = self.fc1(x)
+                hidden = self.act_fn(hidden)
         out, _ = self.fc2(hidden)
         return out
 
@@ -901,6 +909,15 @@ class MiniMaxH3DiTBlock(nn.Module):
             quant_config,
             prefix=f"{prefix}.mlp",
         )
+        runtime = getattr(self.attn, "vdn_runtime", None)
+        if runtime is not None:
+            self.mlp.qbmm_swiglu_enabled = runtime.qbmm_swiglu
+            if runtime.weight_nz and quant_config is not None:
+                from .npu.vdn_quantization import W8A8_PROJECTIONS, prepare_resident_weight
+
+                for path in W8A8_PROJECTIONS:
+                    if path != "mlp.fc1" or not runtime.qbmm_swiglu:
+                        self.get_submodule(path).int8_weight_transform = prepare_resident_weight
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
             arch.adaln_out_features,

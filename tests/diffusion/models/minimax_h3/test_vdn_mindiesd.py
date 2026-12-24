@@ -368,3 +368,12 @@ def test_sequence_parallel_group_is_passed_to_the_sdk(sdk, window, monkeypatch, 
     assert layer(x, **packed(window)) is layer.sentinel
     with pytest.raises(ValueError, match="one complete VDN window"):
         layer(x, **packed(window, packed_total=ROWS * 2))
+
+def test_runtime_keeps_projection_flags_out_of_sdk(sdk):
+    runtime = dict(weight_nz=True, qbmm_swiglu=True, fused_linear_output=True, linear_output_rounding="bf16")
+    layer = install(resolve("torch", minimax_h3_vdn_runtime=runtime))
+    assert layer.vdn_runtime.weight_nz and layer.vdn_runtime.qbmm_swiglu
+    assert "weight_nz" not in layer.options and "qbmm_swiglu" not in layer.options
+    assert layer.options["fused_linear_output"] and layer.options["linear_output_rounding"] == "bf16"
+    with pytest.raises(ValueError, match="weight_nz"):
+        resolve("torch", minimax_h3_vdn_runtime={"weight_nz": "false"})
