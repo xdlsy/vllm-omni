@@ -140,6 +140,41 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
     def __init__(self, model: MiniMaxH3DiTModel, manifest: dict, device: torch.device, *, num_slots: int) -> None:
         super().__init__(model, model.blocks, manifest, device, num_slots=num_slots)
         self._read_executor: ThreadPoolExecutor | None = None
+        self._host_cache: list[torch.Tensor] = []
+
+    def _prepare_host_cache(self, budget: int) -> None:
+        required = sum(block["bytes"] for block in self.blocks)
+        if required > budget:
+            raise ValueError(f"VDN host cache needs {required} bytes per worker, budget is {budget}")
+
+        original_affinity = None
+        cpu_sets = os.getenv("VDN_PREFETCH_CPU_SETS")
+        if cpu_sets:
+            try:
+                lo, hi = map(int, cpu_sets.split(",")[self.device.index].split("-"))
+            except (IndexError, TypeError, ValueError) as error:
+                raise ValueError(f"Invalid VDN_PREFETCH_CPU_SETS entry for {self.device}") from error
+            original_affinity = os.sched_getaffinity(0)
+            local_cpus = original_affinity.intersection(range(lo, hi + 1))
+            if not local_cpus:
+                raise ValueError(f"No configured NUMA-local CPUs available for {self.device}")
+            os.sched_setaffinity(0, local_cpus)
+
+        pinned = []
+        try:
+            for index, block in enumerate(self.blocks):
+                storage = torch.empty(block["bytes"] // 2, dtype=torch.bfloat16, device="cpu", pin_memory=True)
+                self._read_block(index, storage)
+                pinned.append(storage)
+        finally:
+            if original_affinity is not None:
+                os.sched_setaffinity(0, original_affinity)
+        self._host_cache = pinned
+
+    def _host_block(self, index: int, slot: int) -> torch.Tensor:
+        if self._host_cache:
+            return self._host_cache[index]
+        return super()._host_block(index, slot)
 
     @staticmethod
     def _pread_spans(spans: list[tuple[int, dict, int]], staging: memoryview) -> int:
@@ -188,6 +223,12 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
 
     def deactivate(self) -> None:
         try:
+            self.park_device()
+        finally:
+            self._host_cache.clear()
+
+    def park_device(self) -> None:
+        try:
             super().deactivate()
         finally:
             if self._read_executor is not None:
@@ -199,6 +240,9 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             return
         super().activate()
         try:
+            budget = int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0"))
+            if budget and not self._host_cache:
+                self._prepare_host_cache(budget)
             assert self.executor is not None
             self.executor.submit(torch.accelerator.set_device_index, self.device).result()
         except BaseException:

@@ -87,3 +87,14 @@ curl --fail-with-body --silent --show-error --max-time 480 \
   -F "input_references=@$REFERENCE_VIDEO;type=video/mp4" \
   -o output.mp4
 ```
+
+### Reusing streamed VDN weights across requests
+
+Set `VDN_PREFETCH_HOST_BUDGET` in bytes per worker to keep all DiT blocks in pinned CPU memory.
+The default (`0`) streams blocks from disk. A positive budget must cover all blocks in that worker,
+in addition to the regular staging slots. The first activation populates the cache. Request teardown
+releases device slots, and full offloader deactivation releases the host weights.
+
+On Linux, `VDN_PREFETCH_CPU_SETS` optionally specifies one inclusive CPU range per local device
+(e.g. `0-15,16-31` for two devices). Cache allocation temporarily uses the intersection of that
+range with the current CPU affinity.
