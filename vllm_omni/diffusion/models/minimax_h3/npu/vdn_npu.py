@@ -159,7 +159,11 @@ def build_vdn_attention(
             parallel["split_qkv_aux"] = False
         runtime.update(
             options.model_dump(
-                include={"fused_linear_output", "verify_linear_output", "linear_output_rounding"}, exclude_defaults=True
+                include={
+                    "fused_linear_output", "verify_linear_output", "linear_output_rounding",
+                    "fused_qk_norm_rope", "laser_guard", "laser_reuse_kv", "laser_batch_q",
+                },
+                exclude_defaults=True,
             )
         )
 

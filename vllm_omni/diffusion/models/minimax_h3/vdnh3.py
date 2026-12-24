@@ -472,6 +472,10 @@ class VDNRuntimeConfig(BaseModel):
     weight_nz: bool = False
     qbmm_swiglu: bool = False
     split_qkv_aux: bool = True
+    fused_qk_norm_rope: bool = True
+    laser_guard: Literal["always", "auto"] = "always"
+    laser_reuse_kv: bool = False
+    laser_batch_q: bool = False
     kv_layout: Literal["contiguous", "paged"] = "contiguous"
     fused_linear_output: bool = False
     verify_linear_output: bool = False
