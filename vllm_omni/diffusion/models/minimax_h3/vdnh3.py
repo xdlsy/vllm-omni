@@ -193,9 +193,19 @@ class AscendVDNOffloadConfig(BaseModel):
 
     def check_execution(self, config: OmniDiffusionConfig, *, native_ref2va: bool, dit_offloaded: bool) -> None:
         parallel = config.parallel_config
-        degrees = (parallel.ulysses_degree, parallel.ring_degree, parallel.allgather_degree)
-        if not native_ref2va or parallel.tensor_parallel_size != 1 or degrees != (8, 1, 1):
-            raise ValueError("Ascend VDN weight streaming requires native Ref2VA with SP8 and DiT TP1")
+        use_fla = config.additional_config.get(VDN_MINDIESD) == "fla_npu"
+        degrees = (2, 4, 8) if use_fla else (8,)
+        if (
+            not native_ref2va
+            or parallel.tensor_parallel_size != 1
+            or parallel.ulysses_degree not in degrees
+            or parallel.ring_degree != 1
+            or parallel.allgather_degree != 1
+        ):
+            supported = "SP2/4/8" if use_fla else "SP8"
+            raise ValueError(
+                f"Ascend VDN weight streaming requires native Ref2VA with pure Ulysses {supported} and DiT TP1"
+            )
         if (
             parallel.ulysses_mode != "strict"
             or parallel.ulysses_a2a_backend == "copy_engine"

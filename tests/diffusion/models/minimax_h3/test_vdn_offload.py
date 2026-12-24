@@ -158,8 +158,19 @@ def test_ascend_checkpoint_reads(tmp_path, monkeypatch, positional):
         assert output == b"abcdefghijklWXYZ"
         assert offloader.stats["bytes_read"] == len(output)
         assert len(reader_threads) == (2 if positional else 0)
+        with pytest.raises(ValueError, match="needs 16 bytes"):
+            offloader._prepare_host_cache(15)
+        empty = torch.empty
+        monkeypatch.setattr(torch, "empty", lambda *args, **kw: empty(*args, **{**kw, "pin_memory": False}))
+        offloader._prepare_host_cache(16)
+        cached = offloader._host_block(0, 0)
+        assert cached.view(torch.uint8).numpy().tobytes() == output
+        offloader.park_device()
+        assert offloader._host_block(0, 1) is cached
+        assert offloader.stats["bytes_read"] == 32
     finally:
         offloader.deactivate()
+    assert not offloader._host_cache
 
 
 @pytest.mark.parametrize("slots", [True, 1, 4, "2"])

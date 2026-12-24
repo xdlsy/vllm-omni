@@ -8,6 +8,13 @@ Use eager, non-streaming, full-request execution and submit one request
 at a time. The SP8 path uses strict Ulysses with an unchunked HCCL all-to-all.
 Keep other DiT weight managers disabled.
 
+With `minimax_h3_vdn_mindiesd=fla_npu`, the adapter also accepts pure Ulysses
+SP2 and SP4 if the worker memory budget allows. Use the same settings on all ranks.
+Frame statistics start before QKV projection. By default both return paths share
+the Ulysses process group. Set `VLLM_OMNI_VDN_HCCL_WINDOW_GROUP=1` for a separate
+window return group, or `VLLM_OMNI_VDN_AICPU_WINDOW_GROUP=1` with a qualified
+`VLLM_OMNI_VDN_AICPU_WINDOW_RUNTIME` for AICPU mode. The flags are mutually exclusive.
+
 This example uses MindIE-SD Laser on eight Ascend A2 devices. Reference
 image, video, and audio tokens remain global context. The
 [VDN-H3 backend guide](attention_backends/vdnh3_attn.md#ascend-window-attention)
@@ -87,3 +94,14 @@ curl --fail-with-body --silent --show-error --max-time 480 \
   -F "input_references=@$REFERENCE_VIDEO;type=video/mp4" \
   -o output.mp4
 ```
+
+### Reusing streamed VDN weights across requests
+
+Set `VDN_PREFETCH_HOST_BUDGET` in bytes per worker to keep all DiT blocks in pinned CPU memory.
+The default (`0`) streams blocks from disk. A positive budget must cover all blocks in that worker,
+in addition to the regular staging slots. The first activation populates the cache. Request teardown
+releases device slots, and full offloader deactivation releases the host weights.
+
+On Linux, `VDN_PREFETCH_CPU_SETS` optionally specifies one inclusive CPU range per local device
+(e.g. `0-15,16-31` for two devices). Cache allocation temporarily uses the intersection of that
+range with the current CPU affinity.
