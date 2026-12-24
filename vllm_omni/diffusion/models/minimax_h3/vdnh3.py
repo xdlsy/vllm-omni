@@ -477,9 +477,16 @@ class VDNRuntimeConfig(BaseModel):
     laser_reuse_kv: bool = False
     laser_batch_q: bool = False
     kv_layout: Literal["contiguous", "paged"] = "contiguous"
+    bsa_sparsity: float | None = Field(default=None, ge=0, lt=1)
     fused_linear_output: bool = False
     verify_linear_output: bool = False
     linear_output_rounding: Literal["fp32", "bf16"] = "fp32"
+
+    @model_validator(mode="after")
+    def validate_paging(self):
+        if (self.kv_layout == "paged") != (self.bsa_sparsity is not None):
+            raise ValueError("kv_layout='paged' and bsa_sparsity must be set together")
+        return self
 
 
 def resolve_vdn_attention(
