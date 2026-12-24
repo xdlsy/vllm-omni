@@ -469,6 +469,7 @@ class VDNRuntimeConfig(BaseModel):
     weight_nz: bool = False
     qbmm_swiglu: bool = False
     split_qkv_aux: bool = True
+    kv_layout: Literal["contiguous", "paged"] = "contiguous"
     fused_linear_output: bool = False
     verify_linear_output: bool = False
     linear_output_rounding: Literal["fp32", "bf16"] = "fp32"
@@ -482,6 +483,9 @@ def resolve_vdn_attention(
     linear = additional.get(VDN_MINDIESD)
     is_npu = current_omni_platform.is_npu()
     if linear is None and (checkpoint is None or not is_npu):
+        runtime = additional.get("minimax_h3_vdn_runtime")
+        if isinstance(runtime, Mapping) and runtime.get("kv_layout") == "paged":
+            raise ValueError("Paged VDN requires MindIE-SD delegation and a VDN-H3 checkpoint")
         return None
     if checkpoint is None:
         raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")

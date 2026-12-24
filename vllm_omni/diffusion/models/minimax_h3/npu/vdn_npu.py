@@ -151,6 +151,10 @@ def build_vdn_attention(
     )
 
     if options is not None:
+        if options.kv_layout != "contiguous":
+            if options.kv_layout not in getattr(vdn_attention, "supported_kv_layouts", ()):
+                raise ValueError(f"MindIE-SD does not support VDN kv_layout={options.kv_layout!r}")
+            runtime["kv_layout"] = options.kv_layout
         if ulysses is not None and not options.split_qkv_aux:
             parallel["split_qkv_aux"] = False
         runtime.update(

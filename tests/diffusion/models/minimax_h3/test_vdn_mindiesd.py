@@ -377,3 +377,17 @@ def test_runtime_keeps_projection_flags_out_of_sdk(sdk):
     assert layer.options["fused_linear_output"] and layer.options["linear_output_rounding"] == "bf16"
     with pytest.raises(ValueError, match="weight_nz"):
         resolve("torch", minimax_h3_vdn_runtime={"weight_nz": "false"})
+
+
+def test_vdn_layout_requires_sdk_support(sdk, monkeypatch):
+    assert "kv_layout" not in install(resolve("torch")).options
+    runtime = {"kv_layout": "paged"}
+    with pytest.raises(ValueError, match="delegation"):
+        resolve(None, minimax_h3_vdn_runtime=runtime)
+    with pytest.raises(ValueError, match="does not support"):
+        resolve("torch", minimax_h3_vdn_runtime=runtime)
+    monkeypatch.setattr(SDKLayer, "supported_kv_layouts", {"contiguous", "paged"}, raising=False)
+    layer = install(resolve("torch", minimax_h3_vdn_runtime=runtime))
+    assert layer.options["kv_layout"] == "paged"
+    with pytest.raises(ValueError, match="kv_layout"):
+        resolve("torch", minimax_h3_vdn_runtime={"kv_layout": "invalid"})
