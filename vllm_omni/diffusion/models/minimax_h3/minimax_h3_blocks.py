@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -141,6 +141,24 @@ def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate) -> str | None:
     )
 
 
+class MiniMaxH3AttentionBase(nn.Module):
+    """Shared input projection for native and SDK attention layers."""
+
+    @staticmethod
+    def _build_qkv(arch: MiniMaxH3DiTArchConfig, quant_config: QuantizationConfig | None, prefix: str):
+        return QKVParallelLinear(
+            hidden_size=arch.hidden_size,
+            head_size=arch.attention_head_dim,
+            total_num_heads=arch.num_attention_heads,
+            total_num_kv_heads=arch.num_attention_heads,
+            bias=False,
+            params_dtype=_BF16_DTYPE,
+            quant_config=quant_config,
+            prefix=f"{prefix}.qkv_proj",
+            return_bias=True,
+        )
+
+
 @dataclass
 class MiniMaxH3DiTArchConfig:
     num_layers: int = 50
@@ -202,7 +220,7 @@ def _norm(size: int, *, eps: float, dtype: torch.dtype = _BF16_DTYPE) -> RMSNorm
     return RMSNorm(size, eps=eps, dtype=dtype)
 
 
-class MiniMaxH3Attention(nn.Module):
+class MiniMaxH3Attention(MiniMaxH3AttentionBase):
     # Full sparse checkpoints pin a ratio; legacy adapters use backend top-k.
     vsa_sparsity: float | None = None
     vsa_tile_size: int = 64
@@ -225,17 +243,7 @@ class MiniMaxH3Attention(nn.Module):
         self.head_dim = arch.attention_head_dim
         inner_dim = self.total_num_heads * self.head_dim
         self.softmax_scale = self.head_dim**-0.5
-        self.qkv_proj = QKVParallelLinear(
-            hidden_size=arch.hidden_size,
-            head_size=self.head_dim,
-            total_num_heads=self.total_num_heads,
-            total_num_kv_heads=self.total_num_heads,
-            bias=False,
-            params_dtype=_BF16_DTYPE,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-            return_bias=True,
-        )
+        self.qkv_proj = self._build_qkv(arch, quant_config, prefix)
         self.num_heads = self.qkv_proj.num_heads
         self.num_kv_heads = self.qkv_proj.num_kv_heads
         self.rot_dim = 6 * arch.rope_inv_freq_len
@@ -861,7 +869,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         layer_index: int,
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
         operation: AttentionOperation | None = None,
-        attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        attention_cls: Callable[..., MiniMaxH3AttentionBase] = MiniMaxH3Attention,
     ) -> None:
         super().__init__()
         self.layer_index = int(layer_index)
@@ -886,7 +894,8 @@ class MiniMaxH3DiTBlock(nn.Module):
         # there for the baseline too, so the refiner registers neither check.
         if not isinstance(self.attn.attention, StrategyAttention):
             self.attn.attention.add_schedule_candidate_check(_candidate_excludes_packed_padding)
-            self.attn.attention.add_schedule_candidate_check(self.attn._vsa_candidate_needs_gate)
+            if isinstance(self.attn, MiniMaxH3Attention):
+                self.attn.attention.add_schedule_candidate_check(self.attn._vsa_candidate_needs_gate)
         self.mlp = MiniMaxH3MLP(
             arch,
             quant_config,

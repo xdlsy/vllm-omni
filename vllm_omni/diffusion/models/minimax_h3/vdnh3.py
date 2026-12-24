@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import functools
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
@@ -57,7 +57,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
+from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -276,6 +276,10 @@ class VDNCheckpoint:
 
     @classmethod
     def from_od_config(cls, od_config: OmniDiffusionConfig, transformer: MiniMaxH3DiTModel) -> VDNCheckpoint | None:
+        return cls.resolve(od_config, head_dim=transformer.arch.attention_head_dim)
+
+    @classmethod
+    def resolve(cls, od_config: OmniDiffusionConfig, *, head_dim: int) -> VDNCheckpoint | None:
         """Claim ``--lora-path`` when it names a VDN checkpoint.
 
         Only a ``VDNH3_ATTN`` deployment resolves a Hub repository id, so another
@@ -288,7 +292,7 @@ class VDNCheckpoint:
         strategy_active = getattr(attention_config, "strategy", None) is not None
         vdn_backend = not strategy_active and _resolve_dit_attention_backend(od_config) == "VDNH3_ATTN"
         root = _checkpoint_dir(path, from_hub=vdn_backend) if path else None
-        checkpoint = cls.from_path(root, head_dim=transformer.arch.attention_head_dim) if root is not None else None
+        checkpoint = cls.from_path(root, head_dim=head_dim) if root is not None else None
         if checkpoint is not None and strategy_active:
             raise ValueError("VDN-H3 checkpoints do not support attention strategies")
         if checkpoint is None and vdn_backend:
@@ -438,6 +442,31 @@ class VDNCheckpoint:
 # --------------------------------------------------------------------------
 # Modules
 # --------------------------------------------------------------------------
+
+
+VDN_MINDIESD = "minimax_h3_vdn_mindiesd"
+
+
+def resolve_vdn_attention(
+    od_config: Any, checkpoint: VDNCheckpoint | None, arch: Callable[[], Any]
+) -> Any | None:
+    """Use MindIE-SD for Ascend VDN, leaving other platforms native unless explicitly requested."""
+    additional = getattr(od_config, "additional_config", None) or {}
+    linear = additional.get(VDN_MINDIESD)
+    is_npu = current_omni_platform.is_npu()
+    if linear is None and (checkpoint is None or not is_npu):
+        return None
+    if checkpoint is None:
+        raise ValueError(f"{VDN_MINDIESD} requires a VDN-H3 checkpoint")
+    from .npu.vdn_npu import build_vdn_attention
+
+    return build_vdn_attention(
+        checkpoint.config,
+        arch(),
+        linear_backend=linear,
+        streaming=VDN_OFFLOAD in additional,
+        spec=_resolve_dit_attention_spec(od_config),
+    )
 
 
 def _column(in_features: int, out_features: int, *, bias: bool, prefix: str) -> ColumnParallelLinear:

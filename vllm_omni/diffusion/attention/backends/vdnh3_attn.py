@@ -16,10 +16,9 @@ The window in a packed ``[text | conditions | audio | video | pad]`` document:
   (``rows``), as key columns (``columns``) or both;
 * padding rows sit outside every window and come back as zeros.
 
-The mask is executed as a union of dense attention calls, one per group of
-query rows that share a key set, so each call is an ordinary FlashAttention
-forward over gathered keys. Without window metadata (the token refiner, a dense
-checkpoint) the backend is exactly ``FLASH_ATTN``.
+The window plan groups rows that share a key set. On Ascend, the full MindIE-SD
+layer handles configured windows. Native execution uses grouped attention. Without window metadata the
+backend delegates to the original dense implementation.
 """
 
 from __future__ import annotations
@@ -186,6 +185,8 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu():
+            return
         if current_omni_platform.is_xpu():
             # The window is exact dense attention; SDPA is always available on
             # XPU, while vLLM XPU FlashAttention is preferred when present.
@@ -210,6 +211,12 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
 
 class VDNAttentionImpl(FlashAttentionImpl):
+    _supported_kv_cache_dtypes = {
+        platform: dtypes
+        for platform, dtypes in FlashAttentionImpl._supported_kv_cache_dtypes.items()
+        if platform != "npu"
+    }
+
     def __init__(
         self,
         num_heads: int,
@@ -223,6 +230,10 @@ class VDNAttentionImpl(FlashAttentionImpl):
         role: str = "self",
         **extra_impl_args,
     ) -> None:
+        options = dict(backend_kwargs or {})
+        provider = options.pop("vdn_npu_provider", None)
+        if provider is not None and not current_omni_platform.is_npu():
+            raise ValueError("VDN NPU window options require an Ascend NPU")
         super().__init__(
             num_heads=num_heads,
             head_size=head_size,
@@ -231,7 +242,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             num_kv_heads=num_kv_heads,
             prefix=prefix,
             qkv_layout=qkv_layout,
-            backend_kwargs=backend_kwargs,
+            backend_kwargs=options or None,
             role=role,
             **extra_impl_args,
         )
@@ -242,7 +253,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             causal=causal,
             num_kv_heads=num_kv_heads,
             prefix=prefix,
-            backend_kwargs=backend_kwargs,
+            backend_kwargs=options or None,
         )
 
     def _dense(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:

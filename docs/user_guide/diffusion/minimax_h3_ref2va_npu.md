@@ -1,0 +1,89 @@
+# MiniMax-H3 Ref2VA on Ascend
+
+Serve the native MiniMax-H3 Ref2VA partition with the OpenVDN hybrid
+attention adapter and file-backed DiT weight streaming. This experimental
+configuration uses eight-way Ulysses sequence parallelism (SP8), DiT tensor
+parallelism of one, and W8A8 for the attention and feed-forward projections.
+Use eager, non-streaming, full-request execution and submit one request
+at a time. The SP8 path uses strict Ulysses with an unchunked HCCL all-to-all.
+Keep other DiT weight managers disabled.
+
+This example uses MindIE-SD Laser on eight Ascend A2 devices. Reference
+image, video, and audio tokens remain global context. The
+[VDN-H3 backend guide](attention_backends/vdnh3_attn.md#ascend-window-attention)
+describes the attention window and provider choices.
+
+## Prerequisites
+
+- A vLLM-Omni installation with the Ascend VDN integration, a compatible
+    CANN and `torch_npu` stack, and Ascend Triton.
+- An FLA-NPU wheel exposing `fla_npu.ops.ascendc.vdn_forward_from_features`
+    and the matching VDN operator for your device. Install MindIE-SD's Laser
+    operator for this example and expose both operators to every worker.
+- A local [MiniMax-H3 checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3).
+    Set `MODEL_DIR` to the root containing `model_index.json` and `Ref2VA/`.
+    Set `VDN_ADAPTER_DIR` to the `stage-dmd-step-250` directory from
+    [OpenVDN](https://huggingface.co/OpenVDN/vdn-minimax-h3).
+- A writable cache directory shared by the workers. Allow space for
+    one set of overlays per checkpoint and adapter revision.
+
+## Prepare weights
+
+On first use, one worker fuses the adapters and quantizes the four DiT
+projections per block. Other workers wait for the completed cache and reuse
+it. Subsequent starts with the same sources reuse those files. By default
+they live under `$VLLM_CACHE_ROOT/minimax_h3_vdn`. Set `cache_dir` to an
+absolute path in `minimax_h3_ascend_vdn_offload` to override the location.
+
+To use existing overlays instead, supply both `fused_weights_dir` and
+`w8a8_weights_dir` as absolute paths and omit `cache_dir`. Both directories
+must come from the same Ref2VA checkpoint and VDN adapter.
+
+## Start the server
+
+Set `API_PORT` to an available port. The example uses automatic preparation.
+`num_slots` accepts 2 or 3 and defaults to 3.
+
+Use the same FLA-NPU frontend and operator revision on all ranks.
+
+Ascend VDN delegates both branches to MindIE-SD by default. Install a
+build that exposes `vdn_attention` in
+`mindiesd.layers.flash_attn`. MindIE-SD selects the linear frontend and
+validates window settings. This streaming configuration requires FLA-NPU.
+See the [VDN-H3 backend guide](attention_backends/vdnh3_attn.md#mindie-sd-execution).
+
+```bash
+additional_config='{
+  "minimax_h3_vdn_mindiesd": "fla_npu",
+  "minimax_h3_ascend_vdn_offload": {"num_slots": 3}
+}'
+
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+vllm serve "$MODEL_DIR" --omni --host 127.0.0.1 --port "$API_PORT" \
+  --trust-remote-code --task-type ref2va --dtype bfloat16 --num-gpus 8 \
+  --tensor-parallel-size 1 --usp 8 --ring 1 --text-encoder-tp-size 8 \
+  --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 8 \
+  --enforce-eager --lora-path "$VDN_ADAPTER_DIR" \
+  --additional-config "$additional_config" \
+  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"laser"}}}'
+```
+
+Wait for the health endpoint to respond successfully before sending a request.
+
+## Generate video and audio from references
+
+Set `PROMPT_FILE`, `REFERENCE_IMAGE`, and `REFERENCE_VIDEO` to local files.
+The adapter uses eight Euler denoising steps and video and audio flow shifts
+of 12 and 3.
+
+```bash
+curl --fail-with-body --silent --show-error --max-time 480 \
+  "http://127.0.0.1:$API_PORT/v1/videos/sync" \
+  -F "prompt=<$PROMPT_FILE" \
+  -F width=1344 -F height=768 -F fps=24 -F num_inference_steps=8 -F seed=0 -F flow_shift=12 \
+  -F quality=lossless \
+  -F 'extra_params={"task":"ref2va","duration":10,"audio_flow_shift":3.0,"sampler":"euler"}' \
+  -F "input_references=@$REFERENCE_IMAGE;type=image/jpeg" \
+  -F "input_references=@$REFERENCE_VIDEO;type=video/mp4" \
+  -o output.mp4
+```
