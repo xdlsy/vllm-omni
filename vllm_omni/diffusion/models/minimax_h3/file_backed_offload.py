@@ -222,12 +222,8 @@ class FileBackedBlockOffloader:
         self.stats["blocks_read"] += 1
 
     @torch.inference_mode()
-    def _prefetch(
-        self, index: int, slot: int, compute_done: torch.Event | None
-    ) -> tuple[int, torch.Tensor, torch.Event]:
-        assert self.copy_stream is not None
-        block = self.blocks[index]
-        size = block["bytes"] // 2
+    def _host_block(self, index: int, slot: int) -> torch.Tensor:
+        size = self.blocks[index]["bytes"] // 2
         staging = self.cpu_slots[slot][:size]
         source, missing = self.cache.host_buffer(index, staging) if self.cache else (staging, True)
         if source is not staging and missing:
@@ -239,6 +235,15 @@ class FileBackedBlockOffloader:
             self._read_block(index, staging)
         else:
             staging.copy_(source)
+        return staging
+
+    def _prefetch(
+        self, index: int, slot: int, compute_done: torch.Event | None
+    ) -> tuple[int, torch.Tensor, torch.Event]:
+        assert self.copy_stream is not None
+        block = self.blocks[index]
+        size = block["bytes"] // 2
+        staging = self._host_block(index, slot)
         weights = self.gpu_slots[slot]
         if self.cache:
             weights = self.cache.gpu.get(index, weights)
@@ -319,6 +324,10 @@ class FileBackedBlockOffloader:
             self._restore_offloaded_tensors(entries)
         if slot is not None and (following := next(self._pending, None)) is not None:
             self._submit(following, slot)
+
+    def park_device(self) -> None:
+        """Release request resources. Persistent caches may override this boundary."""
+        self.deactivate()
 
     def deactivate(self) -> None:
         if self.executor is not None:

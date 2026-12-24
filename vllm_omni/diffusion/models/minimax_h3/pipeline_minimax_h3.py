@@ -2724,7 +2724,7 @@ class MiniMaxH3Pipeline(
                 offloader.activate()
                 yield offloader
             finally:
-                offloader.deactivate()
+                offloader.park_device()
             return
         controller = getattr(self, "_dlo_residency_controller", None)
         if controller is not None and enabled:
