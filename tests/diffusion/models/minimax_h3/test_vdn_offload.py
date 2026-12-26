@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import weakref
 from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -26,8 +28,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 def test_staged_projection_preserves_output_channels(projection, monkeypatch):
     import sys
 
-    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _reorder_grouped_qkv_to_qkv
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
 
     raw = torch.arange(18, dtype=torch.int8).view(6, 3)
     prepared = raw
@@ -335,8 +337,8 @@ def test_activation_cache_restores_context_after_nested_failure() -> None:
 
 
 def test_mlp_fused_route_consumes_fc1_once_and_keeps_fc2(monkeypatch) -> None:
-    from vllm_omni.diffusion.models.minimax_h3.npu import vdn_quantization as quantized_projection
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3MLP
+    from vllm_omni.diffusion.models.minimax_h3.npu import vdn_quantization as quantized_projection
 
     calls: list[str] = []
 
@@ -446,6 +448,7 @@ def test_vdn_rotating_weight_slots(monkeypatch, mode):
     loader._transposed = set()
     loader._nz_keys = {}
     loader._nz_slots = []
+    loader._qkv_nz = {}
     loader.device = torch.device("cpu")
     loader.copy_stream = nullcontext()
     loader.num_slots = 2
@@ -479,8 +482,193 @@ def test_vdn_rotating_weight_slots(monkeypatch, mode):
         assert pointers[0] == pointers[2] != pointers[1]
 
 
+@pytest.fixture
+def qkv_loader(monkeypatch):
+    import sys
+
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_offload import VDNBlockOffloader
+
+    empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda *args, pin_memory=False, **kw: empty(*args, **kw))
+    for obj, names in (
+        (torch, ("Stream", "Event")),
+        (torch.accelerator, ("synchronize", "set_device_index", "current_stream")),
+    ):
+        for name in names:
+            monkeypatch.setattr(obj, name, MagicMock())
+    layout = SimpleNamespace(
+        allocate_nz_weight=lambda shape, dtype, device: empty(shape, dtype=dtype, device=device),
+        probe_nz_weights=lambda *args: None,
+    )
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.weight_layout", layout)
+    eagle = SimpleNamespace(eagle_swiglu_available=None, eagle_swiglu_nz_shape=None)
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.eagle_ffn_linear", eagle)
+    monkeypatch.delenv("VDN_PREFETCH_CPU_SETS", raising=False)
+    monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "36")
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "18")
+    model = nn.Module()
+    model.blocks = nn.ModuleList()
+    blocks = []
+    for i, offset in enumerate((4, 0, 6)):
+        layer = nn.Module()
+        layer.attn = nn.Module()
+        layer.attn.vdn_runtime = SimpleNamespace(weight_nz=True, qbmm_swiglu=False)
+        entries = []
+        for key, cols, start in (("qkv_proj", 3, offset), ("out_proj", 2, 8 if offset == 0 else 0)):
+            proj = nn.Module()
+            proj.register_buffer("w8_weight", torch.empty(2, cols, dtype=torch.int8, device="meta"))
+            setattr(layer.attn, key, proj)
+            name = f"blocks.{i}.attn.{key}.w8_weight"
+            entries.append(
+                dict(runtime_name=name, shape=[2, cols], buffer_offset=start, bytes=2 * cols, dtype="I8", buffer=True)
+            )
+        model.blocks.append(layer)
+        blocks.append(dict(parameters=entries, bytes=12))
+    manifest = dict(model_path=".", blocks=blocks, resident_tensors=[], shards=[])
+    loader = VDNBlockOffloader(model, manifest, torch.device("cpu"), num_slots=2)
+    monkeypatch.setattr(loader, "_read_block", lambda i, buf: buf.view(torch.int8).copy_(torch.arange(12) + 12 * i))
+    try:
+        yield loader
+    finally:
+        loader.deactivate()
+
+
+@pytest.mark.parametrize("mode", ["unset", "zero", "no_host", "no_nz", "mixed_shapes"])
+def test_qkv_nz_requires_opt_in_and_both_caches(qkv_loader, monkeypatch, mode):
+    loader = qkv_loader
+    if mode == "unset":
+        monkeypatch.delenv("VDN_PREFETCH_QKV_NZ_BUDGET")
+    elif mode == "zero":
+        monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")
+    elif mode == "no_host":
+        monkeypatch.delenv("VDN_PREFETCH_HOST_BUDGET")
+    elif mode == "no_nz":
+        loader._runtime.weight_nz = False
+    else:
+        loader.blocks[1]["parameters"][0]["shape"] = [3, 2]
+    loader.activate()
+    assert loader.stats["h2d_bytes"] == 0
+    for _ in range(2):
+        _, weights, _ = loader._prefetch(0, 0, None)
+        assert torch.equal(weights.view(torch.int8), torch.arange(12))
+    assert loader.stats["h2d_bytes"] == 24
+
+
+def test_qkv_nz_rejects_insufficient_budget_before_upload(qkv_loader, monkeypatch):
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "17")
+    with pytest.raises(ValueError, match="needs 18 bytes"):
+        qkv_loader.activate()
+    assert qkv_loader.executor is None and not qkv_loader.gpu_slots
+    assert qkv_loader.stats["h2d_bytes"] == 0
+
+
+def test_qkv_nz_charges_physical_storage(qkv_loader, monkeypatch):
+    import sys
+
+    def padded_weight(shape, dtype, device):
+        return torch.empty((2, 4), dtype=dtype, device=device)[:, : shape[1]]
+
+    layout = sys.modules["mindiesd.layers.weight_layout"]
+    monkeypatch.setattr(layout, "allocate_nz_weight", padded_weight)
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "23")
+    with pytest.raises(ValueError, match="needs 24 bytes"):
+        qkv_loader.activate()
+    assert qkv_loader.stats["h2d_bytes"] == 0
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "24")
+    qkv_loader.activate()
+    assert sum(t.untyped_storage().nbytes() for t in qkv_loader._qkv_nz.values()) == 24
+    assert qkv_loader.stats["h2d_bytes"] == 18
+
+
+@pytest.mark.parametrize("offset", [-1, 7])
+def test_qkv_nz_rejects_out_of_bounds_span(qkv_loader, offset):
+    qkv_loader.blocks[0]["parameters"][0]["buffer_offset"] = offset
+    with pytest.raises(ValueError, match="QKV byte range"):
+        qkv_loader.activate()
+    assert not qkv_loader._qkv_nz and not qkv_loader.gpu_slots
+
+
+def test_qkv_nz_failed_activation_releases_partial_cache(qkv_loader, monkeypatch):
+    import sys
+
+    layout = sys.modules["mindiesd.layers.weight_layout"]
+    allocate = layout.allocate_nz_weight
+    refs = []
+
+    def fail_third(shape, dtype, device):
+        if shape == (2, 3) and len(refs) == 2:
+            raise torch.OutOfMemoryError("QKV allocation failed")
+        tensor = allocate(shape, dtype, device)
+        if shape == (2, 3):
+            refs.append(weakref.ref(tensor))
+        return tensor
+
+    monkeypatch.setattr(layout, "allocate_nz_weight", fail_third)
+    with pytest.raises(torch.OutOfMemoryError) as error:
+        qkv_loader.activate()
+    assert error.value.__traceback__ is not None
+    assert len(refs) == 2 and all(ref() is None for ref in refs)
+    assert not qkv_loader._qkv_spans and not qkv_loader._host_cache
+
+
+def test_qkv_nz_preserves_full_block_cache(qkv_loader):
+    from vllm_omni.diffusion.offloader.block_cache import BlockCache
+
+    loader = qkv_loader
+    loader.activate()
+    cache = loader.cache = BlockCache([12] * 3, loader.device)
+    cache.gpu[0] = torch.empty_like(loader.gpu_slots[0])
+    loader._prefetch(0, 0, None)
+    assert torch.equal(cache.gpu[0].view(torch.int8), torch.arange(12))
+    assert loader.stats["h2d_bytes"] == 30
+    cache.ready.add(0)
+    with loader.layer(0) as layer:
+        weight = layer.attn.qkv_proj.w8_weight
+        assert weight._vdn_prepared_nz and torch.equal(weight, torch.arange(4, 10).view(2, 3))
+
+
+def test_qkv_nz_skips_only_weight_and_releases_on_park(qkv_loader):
+    loader = qkv_loader
+    loader.activate()
+    host = loader._host_cache[0]
+    assert loader.stats["h2d_bytes"] == 18
+    refs = []
+    for step in range(2):
+        expected = [torch.full((12,), -1, dtype=torch.int8) for _ in loader.gpu_slots]
+        for slot in loader.gpu_slots:
+            slot.view(torch.int8).fill_(-1)
+        with loader.run():
+            for i, offset in enumerate((4, 0, 6)):
+                raw = torch.arange(12, dtype=torch.int8) + 12 * i
+                with loader.layer(i) as layer:
+                    qkv = layer.attn.qkv_proj.w8_weight
+                    assert qkv._vdn_prepared_nz and torch.equal(qkv, raw[offset : offset + 6].view(2, 3))
+                    if step:
+                        assert qkv is refs[i]()
+                    else:
+                        refs.append(weakref.ref(qkv))
+                    del qkv
+                    out = layer.attn.out_proj.w8_weight
+                    assert out._vdn_prepared_nz and torch.equal(out, (raw[-4:] if i == 1 else raw[:4]).view(2, 2))
+                    slot = expected[i % 2]
+                    slot[:offset] = raw[:offset]
+                    slot[offset + 6 :] = raw[offset + 6 :]
+                    assert torch.equal(loader.gpu_slots[i % 2].view(torch.int8), slot)
+        assert loader.stats["h2d_bytes"] == 18 + (step + 1) * 18
+    loader.park_device()
+    assert all(ref() is None for ref in refs)
+    assert loader._host_cache[0] is host
+    loader.activate()
+    assert loader.stats["h2d_bytes"] == 72
+    with loader.run(), loader.layer(0) as layer:
+        assert torch.equal(layer.attn.qkv_proj.w8_weight, torch.arange(4, 10).view(2, 3))
+    loader.deactivate()
+    assert not loader._host_cache and not loader._qkv_nz
+
+
 def test_exact_projection_cache_uses_streamed_generation_across_rebind(monkeypatch) -> None:
     import vllm.distributed as parallel
+
     from vllm_omni.diffusion.cache.exact_projection_cache import ExactProjectionCache
 
     monkeypatch.setattr(parallel, "get_tensor_model_parallel_world_size", lambda: 1)

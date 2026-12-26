@@ -134,3 +134,17 @@ the full local shard. Pinned blocks allow ShortConv and enabled AdaLN caches to 
 across slot rotations. Deactivation invalidates these caches. With both `weight_nz` and
 `qbmm_swiglu`, set `VDN_PREFETCH_PRETRANSPOSE_FC1=1` to transpose eligible FC1 weights once
 while filling the pinned cache. The original checkpoint remains unchanged.
+
+### Keep INT8 QKV projections on the NPU
+
+Set `VDN_PREFETCH_QKV_NZ_BUDGET` in bytes per worker to keep each block's existing INT8
+QKV weight in device NZ storage. The default is `0` (disabled). Enable `weight_nz` and
+pin all blocks with `VDN_PREFETCH_HOST_BUDGET` first. If any block lacks an eligible QKV
+matrix or NZ slots are unavailable, the offloader keeps its usual staging path.
+
+For example, `VDN_PREFETCH_QKV_NZ_BUDGET=6442450944` allows 6 GiB per worker.
+A positive budget must cover all eligible QKV matrices including layout padding or
+activation raises `ValueError`. Allow additional memory for staging and activations.
+The first activation uploads these weights once. Subsequent prefetches skip their bytes
+unless a full block cache needs the entire block. The cache preserves the original INT8
+values. Parking the device releases the NZ weights and reactivation reloads them.
