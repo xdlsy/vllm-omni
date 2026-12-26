@@ -148,3 +148,18 @@ activation raises `ValueError`. Allow additional memory for staging and activati
 The first activation uploads these weights once. Subsequent prefetches skip their bytes
 unless a full block cache needs the entire block. The cache preserves the original INT8
 values. Parking the device releases the NZ weights and reactivation reloads them.
+
+### Reuse INT8 output and MLP projections
+
+Set `VDN_PREFETCH_EXTRA_NZ_BUDGET` to an independent byte budget per worker.
+The default is zero. This option needs the full host cache and eligible
+`weight_nz` slots. It caches `attn.out_proj`, `mlp.fc1` and `mlp.fc2` in the
+same NZ format used by the rotating slots. It works with or without QKV
+residency. A positive budget below the required physical storage raises an
+error during activation. Account separately for activation memory, staging
+slots, and any QKV budget.
+
+The initial upload includes each eligible weight. Later transfers skip
+resident weights except when populating a full block cache or preserving the
+ND fallback for fused FC1. Parking releases these weights. No new rounding or
+quantization is applied.
