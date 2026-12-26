@@ -149,6 +149,20 @@ The first activation uploads these weights once. Subsequent prefetches skip thei
 unless a full block cache needs the entire block. The cache preserves the original INT8
 values. Parking the device releases the NZ weights and reactivation reloads them.
 
+Set `VDN_PREFETCH_QKV_PIPELINE=1` on **every rank** to start each Ulysses exchange as
+soon as its Q, K or V projection finishes. The default is off. This requires the
+MindIE-SD `forward_qkv_pipeline` entry point, SP8, `split_qkv_aux=true`, and bias-free
+W8A8 QKV. Each forward quantizes the input once and uses three slices of the existing
+output scales. The kernel shape changes, so check numerical equivalence against the
+same quantized baseline.
+
+The pipeline keeps the full resident matrix and three NZ pieces per block. Include both
+in `VDN_PREFETCH_QKV_NZ_BUDGET`. For the 50-block 5376 × 21504 model, allow 12 GiB per
+worker (`12884901888` bytes) for this cache. Activation fails if prerequisites or budget
+are missing. Use the same software, cache settings and projection layout on every rank.
+To return to packed QKV exchange, unset the option on all workers before activation.
+
+
 ### Reuse INT8 output and MLP projections
 
 Set `VDN_PREFETCH_EXTRA_NZ_BUDGET` to an independent byte budget per worker.

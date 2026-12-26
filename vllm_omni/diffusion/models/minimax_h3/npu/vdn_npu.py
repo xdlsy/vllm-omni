@@ -273,6 +273,10 @@ def build_vdn_attention(
                 video_start=vdn_window.video_start,
                 grid=(vdn_window.num_frames, vdn_window.frame_height, vdn_window.frame_width),
             )
+            weight = getattr(self.qkv_proj, "w8_weight", None)
+            if hasattr(weight, "_vdn_qkv_parts"):
+                project_one = self.qkv_proj.project_qkv_parts(x, self.local_heads, self.head_dim)
+                return super().forward_qkv_pipeline(x, project_one, rope=rope_table, layout=layout)
             frame_stats = self.prepare_frame_stats(x, layout=layout) if self.sp_size > 1 else None
             qkv = self.qkv_proj(x)
             qkv = qkv[0] if isinstance(qkv, tuple) else qkv

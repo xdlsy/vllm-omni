@@ -508,6 +508,7 @@ def qkv_loader(monkeypatch):
     monkeypatch.delenv("VDN_PREFETCH_CPU_SETS", raising=False)
     monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "36")
     monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "18")
+    monkeypatch.delenv("VDN_PREFETCH_QKV_PIPELINE", raising=False)
     monkeypatch.delenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", raising=False)
     monkeypatch.delenv("VDN_PREFETCH_ADALN_BUDGET", raising=False)
     model = nn.Module()
@@ -840,3 +841,87 @@ def test_resident_adaln_is_independent_of_qkv_and_reloads(qkv_loader, monkeypatc
         assert len(loader._resident_adaln) == 6
     finally:
         loader.deactivate()
+
+
+def _enable_qkv_pipeline(loader, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
+
+    monkeypatch.setenv("VDN_PREFETCH_QKV_PIPELINE", "1")
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "36")
+    for i, block in enumerate(loader.layers):
+        attn = block.attn
+        attn.sp_size, attn.local_heads, attn.head_dim = 8, 1, 1
+        attn.split_qkv_aux = True
+        attn.forward_qkv_pipeline = MagicMock()
+        attn.qkv_proj = AscendW8A8Projection(nn.Linear(2, 3, bias=False, device="meta"))
+        loader.targets[f"blocks.{i}.attn.qkv_proj.w8_weight"] = (attn.qkv_proj, "w8_weight")
+
+
+@pytest.mark.parametrize("case", ["budget", "no_host", "api", "size", "combined", "bias", "width"])
+def test_qkv_pipeline_rejects_incomplete_setup_before_step(qkv_loader, monkeypatch, case):
+    loader = qkv_loader
+    _enable_qkv_pipeline(loader, monkeypatch)
+    attn = loader.layers[-1].attn
+    if case == "budget":
+        monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "35")
+    elif case == "no_host":
+        monkeypatch.delenv("VDN_PREFETCH_HOST_BUDGET")
+    elif case == "api":
+        del attn.forward_qkv_pipeline
+    elif case == "size":
+        attn.sp_size = 1
+    elif case == "combined":
+        attn.split_qkv_aux = False
+    elif case == "bias":
+        attn.qkv_proj.bias = torch.zeros(3)
+    else:
+        attn.head_dim = 2
+    with pytest.raises(ValueError, match="VDN QKV"):
+        loader.activate()
+    assert not loader._qkv_nz and not loader.gpu_slots
+
+
+def test_qkv_pipeline_loads_once_and_releases_parts(qkv_loader, monkeypatch):
+    loader = qkv_loader
+    _enable_qkv_pipeline(loader, monkeypatch)
+    loader.activate()
+    assert loader.stats["h2d_bytes"] == 18
+    refs = []
+    with loader.run():
+        for i in range(3):
+            with loader.layer(i) as layer:
+                weight = layer.attn.qkv_proj.w8_weight
+                assert torch.equal(torch.cat(weight._vdn_qkv_parts, dim=1), weight)
+                refs.extend(weakref.ref(piece) for piece in weight._vdn_qkv_parts)
+                del weight
+    assert loader.stats["h2d_bytes"] == 36
+    assert len(refs) == 9 and all(ref() is not None for ref in refs)
+    loader.park_device()
+    assert all(ref() is None for ref in refs)
+
+
+def test_qkv_pipeline_quantizes_once_and_matches_full_projection(monkeypatch):
+    import sys
+
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
+
+    projection = AscendW8A8Projection(nn.Linear(4, 12, bias=False, device="meta"))
+    projection.w8_weight = torch.arange(48, dtype=torch.int8).reshape(4, 12)
+    projection.w8_weight._vdn_prepared_nz = True
+    projection.w8_weight._vdn_qkv_parts = tuple(y.contiguous() for y in projection.w8_weight.chunk(3, dim=1))
+    projection.w8_scale = torch.arange(1, 13, dtype=torch.float32)
+    x = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
+    quant = MagicMock(return_value=(x.to(torch.int8), torch.tensor([1.0, 2.0])))
+
+    def multiply(a, b, scale, *, pertoken_scale, output_dtype):
+        return (a.float().mm(b.float()) * scale * pertoken_scale[:, None]).to(output_dtype)
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=quant, npu_quant_matmul=multiply))
+    reference = projection(x)[0]
+    quant.reset_mock()
+    project = projection.project_qkv_parts(x, 2, 2)
+    parts = [project(i) for i in range(3)]
+    assert all(part.shape == (2, 2, 2) for part in parts)
+    assert torch.equal(torch.stack(parts, 1).flatten(1), reference)
+    quant.assert_called_once()
+    assert torch.equal(quant.call_args.args[0], x)

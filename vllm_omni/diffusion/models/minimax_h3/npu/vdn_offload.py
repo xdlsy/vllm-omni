@@ -194,6 +194,20 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 for _ in range(self.num_slots)
             ]
 
+    def _check_qkv_pipeline(self) -> None:
+        from .vdn_quantization import AscendW8A8Projection
+
+        for layer in self.layers:
+            attn = layer.attn
+            if (
+                not callable(getattr(attn, "forward_qkv_pipeline", None))
+                or attn.sp_size != 8
+                or not attn.split_qkv_aux
+                or not isinstance(attn.qkv_proj, AscendW8A8Projection)
+                or attn.qkv_proj.bias is not None
+            ):
+                raise ValueError("VDN QKV pipeline needs MindIE-SD support, SP8, split_qkv_aux and bias-free W8A8")
+
     def _prepare_qkv_nz(self, budget: int) -> None:
         """Keep one immutable INT8 NZ projection per block until park_device()."""
         key = "attn.qkv_proj"
@@ -209,11 +223,23 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         }
         if len(entries) != len(self.blocks):
             return
-        required = len(entries) * self._nz_slots[0][key].untyped_storage().nbytes()
+        from mindiesd.layers.weight_layout import allocate_nz_weight
+
+        full = self._nz_slots[0][key]
+        pipeline = os.getenv("VDN_PREFETCH_QKV_PIPELINE") == "1"
+        required = len(entries) * full.untyped_storage().nbytes()
+        if pipeline:
+            self._check_qkv_pipeline()
+            width, outputs = full.shape
+            if outputs % 3 or any(outputs != 3 * b.attn.local_heads * b.attn.head_dim for b in self.layers):
+                raise ValueError("VDN QKV pipeline requires three equally sized head projections")
+            shape = (width, outputs // 3)
+            # Include padding in all three NZ allocations. Reuse the probe for the first Q.
+            with self.copy_stream:
+                probe = allocate_nz_weight(shape, torch.int8, self.device)
+            required += 3 * len(entries) * probe.untyped_storage().nbytes()
         if required > budget:
             raise ValueError(f"VDN QKV NZ cache needs {required} bytes per worker, budget is {budget}")
-
-        from mindiesd.layers.weight_layout import allocate_nz_weight
 
         assert self.copy_stream is not None
         with self.copy_stream:
@@ -231,6 +257,14 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 self.stats["h2d_bytes"] += entry["bytes"]
                 nz.copy_(scratch)
                 nz._vdn_prepared_nz = True
+                if pipeline:
+                    pieces = []
+                    for source in scratch.chunk(3, dim=1):
+                        piece = probe if probe is not None else allocate_nz_weight(shape, torch.int8, self.device)
+                        probe = None
+                        piece.copy_(source.contiguous())
+                        pieces.append(piece)
+                    nz._vdn_qkv_parts = tuple(pieces)
                 self._qkv_nz[entry["runtime_name"]] = nz
                 self._qkv_spans[i] = (start, end)
         self.copy_stream.synchronize()
@@ -512,6 +546,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             if budget and not self._host_cache:
                 self._prepare_host_cache(budget)
             self._prepare_qkv_nz(int(os.getenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")))
+            if os.getenv("VDN_PREFETCH_QKV_PIPELINE") == "1" and len(self._qkv_nz) != len(self.blocks):
+                raise ValueError("VDN QKV pipeline requires full host and resident QKV NZ caches on every rank")
             self._skip_spans.update({i: [span] for i, span in self._qkv_spans.items()})
             self._prepare_extra_nz(int(os.getenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "0")))
             self._prepare_adaln(int(os.getenv("VDN_PREFETCH_ADALN_BUDGET", "0")))

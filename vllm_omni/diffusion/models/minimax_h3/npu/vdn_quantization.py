@@ -60,6 +60,26 @@ class AscendW8A8Projection(nn.Module):
         self.register_buffer("w8_weight", torch.empty(columns, rows, dtype=torch.int8, device="meta"))
         self.register_buffer("w8_scale", torch.empty(rows, dtype=torch.float32, device="meta"))
 
+    def project_qkv_parts(self, x: torch.Tensor, heads: int, dim: int):
+        """Quantize once. The returned callback owns only this forward's activation and weights."""
+        import torch_npu
+
+        from vllm_omni.quantization.activation_cache import dynamic_int8_activation
+
+        parts = self.w8_weight._vdn_qkv_parts
+        if self.bias is not None or len(parts) != 3 or self.w8_scale.shape != (3 * heads * dim,):
+            raise ValueError("Expected bias-free QKV with one scale per output channel")
+        scales = self.w8_scale.chunk(3)
+        values, token_scale = dynamic_int8_activation(x, torch_npu.npu_dynamic_quant)
+
+        def project_one(index: int) -> torch.Tensor:
+            output = torch_npu.npu_quant_matmul(
+                values, parts[index], scales[index], pertoken_scale=token_scale, output_dtype=x.dtype
+            )
+            return output.view(x.shape[0], heads, dim)
+
+        return project_one
+
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         import torch_npu
 
@@ -103,6 +123,7 @@ def try_qbmm_swiglu(linear: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
 
     import torch_npu
     from mindiesd.layers.eagle_ffn_linear import try_int8_swiglu
+
     from vllm_omni.quantization.activation_cache import dynamic_int8_activation
 
     if isinstance(linear, AscendW8A8Projection):
