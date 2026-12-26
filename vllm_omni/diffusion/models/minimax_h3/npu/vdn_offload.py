@@ -273,7 +273,11 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 source = self._block_tensor(entry, self.gpu_slots[0])
                 source.copy_(self._block_tensor(entry, self._host_cache[i]), non_blocking=True)
                 self.stats["h2d_bytes"] += entry["bytes"]
-                nz = allocate_nz_weight(shape, torch.int8, self.device)
+                # The rotating slots are idle for each projection held across steps.
+                if i < self.num_slots:
+                    nz = self._nz_slots[i].pop(key)
+                else:
+                    nz = allocate_nz_weight(shape, torch.int8, self.device)
                 self._copy_nz(entry["runtime_name"], key, source, nz)
                 self._extra_nz[entry["runtime_name"]] = nz
         self.copy_stream.synchronize()

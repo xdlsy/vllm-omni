@@ -709,6 +709,7 @@ def test_extra_nz_reuses_output_and_preserves_uncached_bytes(qkv_loader, monkeyp
     prime = 12 + 18 * qkv
     assert loader.stats["h2d_bytes"] == prime
     assert len(loader._extra_nz) == 3
+    assert all("attn.out_proj" not in slot for slot in loader._nz_slots)
     for step in range(2):
         with loader.run():
             for i, offset in enumerate((4, 0, 6)):
@@ -726,6 +727,7 @@ def test_extra_nz_reuses_output_and_preserves_uncached_bytes(qkv_loader, monkeyp
     assert not loader._extra_nz and not loader._skip_spans
     loader.activate()
     assert len(loader._extra_nz) == 3
+    assert all("attn.out_proj" not in slot for slot in loader._nz_slots)
 
 
 @pytest.mark.parametrize("mode", ["small", "overlap", "no_host", "no_nz"])
