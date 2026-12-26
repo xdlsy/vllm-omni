@@ -194,7 +194,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 for _ in range(self.num_slots)
             ]
 
-    def _check_qkv_pipeline(self) -> None:
+    def _check_qkv_pipeline(self, outputs: int) -> None:
         from .vdn_quantization import AscendW8A8Projection
 
         for layer in self.layers:
@@ -207,8 +207,10 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 or attn.qkv_proj.bias is not None
             ):
                 raise ValueError("VDN QKV pipeline needs MindIE-SD support, SP8, split_qkv_aux and bias-free W8A8")
+            if outputs != 3 * attn.local_heads * attn.head_dim or attn.qkv_proj.w8_scale.shape != (outputs,):
+                raise ValueError("VDN QKV pipeline requires three equal head projections with per-channel scales")
 
-    def _prepare_qkv_nz(self, budget: int) -> None:
+    def _prepare_qkv_nz(self, budget: int, *, pipeline: bool) -> None:
         """Keep one immutable INT8 NZ projection per block until park_device()."""
         key = "attn.qkv_proj"
         if budget <= 0 or len(self._host_cache) != len(self.blocks) or not self._nz_slots:
@@ -226,15 +228,11 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         from mindiesd.layers.weight_layout import allocate_nz_weight
 
         full = self._nz_slots[0][key]
-        pipeline = os.getenv("VDN_PREFETCH_QKV_PIPELINE") == "1"
         required = len(entries) * full.untyped_storage().nbytes()
         if pipeline:
-            self._check_qkv_pipeline()
             width, outputs = full.shape
-            if outputs % 3 or any(outputs != 3 * b.attn.local_heads * b.attn.head_dim for b in self.layers):
-                raise ValueError("VDN QKV pipeline requires three equally sized head projections")
+            self._check_qkv_pipeline(outputs)
             shape = (width, outputs // 3)
-            # Include padding in all three NZ allocations. Reuse the probe for the first Q.
             with self.copy_stream:
                 probe = allocate_nz_weight(shape, torch.int8, self.device)
             required += 3 * len(entries) * probe.untyped_storage().nbytes()
@@ -536,25 +534,47 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 self._read_executor.shutdown(wait=True, cancel_futures=True)
                 self._read_executor = None
 
+    def _activate_local(self, pipeline: bool) -> None:
+        super().activate()
+        self._allocate_nz_slots()
+        budget = int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0"))
+        if budget and not self._host_cache:
+            self._prepare_host_cache(budget)
+        self._prepare_qkv_nz(int(os.getenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")), pipeline=pipeline)
+        if pipeline and (
+            len(self._qkv_nz) != len(self.blocks)
+            or any(len(getattr(weight, "_vdn_qkv_parts", ())) != 3 for weight in self._qkv_nz.values())
+        ):
+            raise ValueError("VDN QKV pipeline requires full host and resident QKV NZ caches on every rank")
+        self._skip_spans.update({i: [span] for i, span in self._qkv_spans.items()})
+        self._prepare_extra_nz(int(os.getenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "0")))
+        self._prepare_adaln(int(os.getenv("VDN_PREFETCH_ADALN_BUDGET", "0")))
+        for spans in self._skip_spans.values():
+            spans.sort()
+        assert self.executor is not None
+        self.executor.submit(torch.accelerator.set_device_index, self.device).result()
+
     def activate(self) -> None:
         if self.executor is not None:
             return
-        super().activate()
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, model_parallel_is_initialized
+
+        pipeline = os.getenv("VDN_PREFETCH_QKV_PIPELINE") == "1"
         try:
-            self._allocate_nz_slots()
-            budget = int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0"))
-            if budget and not self._host_cache:
-                self._prepare_host_cache(budget)
-            self._prepare_qkv_nz(int(os.getenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")))
-            if os.getenv("VDN_PREFETCH_QKV_PIPELINE") == "1" and len(self._qkv_nz) != len(self.blocks):
-                raise ValueError("VDN QKV pipeline requires full host and resident QKV NZ caches on every rank")
-            self._skip_spans.update({i: [span] for i, span in self._qkv_spans.items()})
-            self._prepare_extra_nz(int(os.getenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "0")))
-            self._prepare_adaln(int(os.getenv("VDN_PREFETCH_ADALN_BUDGET", "0")))
-            for spans in self._skip_spans.values():
-                spans.sort()
-            assert self.executor is not None
-            self.executor.submit(torch.accelerator.set_device_index, self.device).result()
+            if not model_parallel_is_initialized() or (sp := get_sp_group()).world_size == 1:
+                self._activate_local(pipeline)
+                return
+
+            # Pure Ulysses shares the SP CPU group. Vote even on failure or a mismatched flag,
+            # without allocating on a device that may have just run out of memory.
+            ready = torch.zeros(2, dtype=torch.int32, device="cpu")  # packed, pipelined
+            try:
+                self._activate_local(pipeline)
+                ready[int(pipeline)] = 1
+            finally:
+                torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN, group=sp.cpu_group)
+            if not ready[int(pipeline)].item():
+                raise RuntimeError("VDN QKV activation failed on a peer or ranks disagree on VDN_PREFETCH_QKV_PIPELINE")
         except BaseException as error:
             clear_frames(error.__traceback__)
             self.deactivate()
