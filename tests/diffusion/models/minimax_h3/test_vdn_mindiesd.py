@@ -395,3 +395,9 @@ def test_vdn_layout_requires_sdk_support(sdk, monkeypatch):
         resolve("torch", minimax_h3_vdn_runtime={"bsa_sparsity": 0.5})
     with pytest.raises(ValueError, match="kv_layout"):
         resolve("torch", minimax_h3_vdn_runtime={"kv_layout": "invalid"})
+
+
+@pytest.mark.parametrize("runtime", [{"bsa_sparsity": 0.5}, {"kv_layout": "invalid"}, {"kv_layout": "paged"}])
+def test_native_path_validates_window_options(sdk, runtime):
+    with pytest.raises(ValueError, match="kv_layout"):
+        resolve(None, minimax_h3_vdn_runtime=runtime)
