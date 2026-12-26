@@ -150,6 +150,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         self._nz_keys: dict[str, str] = {}
         self._qkv_nz: dict[str, torch.Tensor] = {}
         self._qkv_spans: dict[int, tuple[int, int]] = {}
+        self._extra_nz: dict[str, torch.Tensor] = {}
+        self._skip_spans: dict[int, list[tuple[int, int]]] = {}
         self._transposed: set[str] = set()
         self._source = object()
         self._short_convs: dict[int, nn.Module] = {}
@@ -232,17 +234,64 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 self._qkv_spans[i] = (start, end)
         self.copy_stream.synchronize()
 
+    def _skip_weight(self, index: int, entry: dict) -> None:
+        start = entry["buffer_offset"]
+        end = start + entry["bytes"]
+        if start < 0 or end <= start or end > self.blocks[index]["bytes"]:
+            raise ValueError(f"Invalid weight range for VDN block {index}")
+        for other in self.blocks[index]["parameters"]:
+            pos = other["buffer_offset"]
+            if other is not entry and pos < end and pos + other["bytes"] > start:
+                raise ValueError(f"Overlapping weight range for VDN block {index}")
+        self._skip_spans.setdefault(index, []).append((start, end))
+
+    def _prepare_extra_nz(self, budget: int) -> None:
+        """Keep output and MLP projections in NZ. Fused FC1 also needs its ND fallback."""
+        if budget <= 0 or len(self._host_cache) != len(self.blocks) or not self._nz_slots:
+            return
+        entries = []
+        required = 0
+        for i, block in enumerate(self.blocks):
+            for entry in block["parameters"]:
+                key = self._nz_keys.get(entry["runtime_name"])
+                if key not in ("attn.out_proj", "mlp.fc1", "mlp.fc2") or entry["dtype"] != "I8":
+                    continue
+                template = self._nz_slots[0][key]
+                required += template.untyped_storage().nbytes()
+                entries.append((i, entry, key, tuple(template.shape)))
+                if key != "mlp.fc1" or not self._runtime.qbmm_swiglu:
+                    self._skip_weight(i, entry)
+        if required > budget:
+            raise ValueError(f"VDN extra NZ cache needs {required} bytes per worker, budget is {budget}")
+        if not entries:
+            return
+        from mindiesd.layers.weight_layout import allocate_nz_weight
+
+        assert self.copy_stream is not None
+        with self.copy_stream:
+            for i, entry, key, shape in entries:
+                source = self._block_tensor(entry, self.gpu_slots[0])
+                source.copy_(self._block_tensor(entry, self._host_cache[i]), non_blocking=True)
+                self.stats["h2d_bytes"] += entry["bytes"]
+                nz = allocate_nz_weight(shape, torch.int8, self.device)
+                self._copy_nz(entry["runtime_name"], key, source, nz)
+                self._extra_nz[entry["runtime_name"]] = nz
+        self.copy_stream.synchronize()
+
     def _copy_block(self, index: int, staging: torch.Tensor, weights: torch.Tensor) -> int:
-        span = self._qkv_spans.get(index)
-        if span is None or self.cache is not None:
+        spans = self._skip_spans.get(index)
+        if not spans or self.cache is not None:
             return super()._copy_block(index, staging, weights)
-        start, end = span
         src, dst = staging.view(torch.uint8), weights.view(torch.uint8)
-        if start:
-            dst[:start].copy_(src[:start], non_blocking=True)
-        if end < src.numel():
-            dst[end : src.numel()].copy_(src[end:], non_blocking=True)
-        return src.numel() - (end - start)
+        pos = skipped = 0
+        for start, end in spans:
+            if pos < start:
+                dst[pos:start].copy_(src[pos:start], non_blocking=True)
+            skipped += end - start
+            pos = end
+        if pos < src.numel():
+            dst[pos : src.numel()].copy_(src[pos:], non_blocking=True)
+        return src.numel() - skipped
 
     def _transpose_host_fc1(self, block: dict, storage: torch.Tensor) -> None:
         for entry in block["parameters"]:
@@ -258,18 +307,21 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         for entry in block["parameters"]:
             name = entry["runtime_name"]
             key = self._nz_keys.get(name)
-            if key is None or name in self._qkv_nz:
+            if key is None or name in self._qkv_nz or name in self._extra_nz:
                 continue
             target = self._nz_slots[slot][key]
             source = self._block_tensor(entry, weights)
-            if name in self._transposed:
-                target.copy_(source.view_as(target))
-            elif key == "mlp.fc1" and self._runtime.qbmm_swiglu:
-                from mindiesd.layers.eagle_ffn_linear import copy_eagle_swiglu_nz
+            self._copy_nz(name, key, source, target)
 
-                copy_eagle_swiglu_nz(target, source)
-            else:
-                target.copy_(source)
+    def _copy_nz(self, name: str, key: str, source: torch.Tensor, target: torch.Tensor) -> None:
+        if name in self._transposed:
+            target.copy_(source.view_as(target))
+        elif key == "mlp.fc1" and self._runtime.qbmm_swiglu:
+            from mindiesd.layers.eagle_ffn_linear import copy_eagle_swiglu_nz
+
+            copy_eagle_swiglu_nz(target, source)
+        else:
+            target.copy_(source)
 
     def _prepared_tensor(self, entry: dict, weights: torch.Tensor, slot: int | None) -> torch.Tensor:
         name = entry["runtime_name"]
@@ -277,7 +329,9 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             return self._qkv_nz[name]
         key = self._nz_keys.get(name)
         if key is not None and slot is not None:
-            nz = self._nz_slots[slot][key]
+            nz = self._extra_nz.get(name)
+            if nz is None:
+                nz = self._nz_slots[slot][key]
             if key != "mlp.fc1" or not self._runtime.qbmm_swiglu:
                 nz._vdn_prepared_nz = True
                 return nz
@@ -289,7 +343,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             value._vdn_keep_nd = True
         if key == "mlp.fc1" and slot is not None:
             # Keep a logical [K,N] fallback for a rejected fused launch.
-            value._eagle_swiglu_weight_nz = self._nz_slots[slot][key]
+            value._eagle_swiglu_weight_nz = nz
         return value
 
     @contextmanager
@@ -408,6 +462,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         finally:
             self._qkv_nz.clear()
             self._qkv_spans.clear()
+            self._extra_nz.clear()
+            self._skip_spans.clear()
             self._nz_slots.clear()
             self._nz_keys.clear()
             if self._read_executor is not None:
@@ -424,6 +480,10 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             if budget and not self._host_cache:
                 self._prepare_host_cache(budget)
             self._prepare_qkv_nz(int(os.getenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")))
+            self._skip_spans.update({i: [span] for i, span in self._qkv_spans.items()})
+            self._prepare_extra_nz(int(os.getenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "0")))
+            for spans in self._skip_spans.values():
+                spans.sort()
             assert self.executor is not None
             self.executor.submit(torch.accelerator.set_device_index, self.device).result()
         except BaseException as error:

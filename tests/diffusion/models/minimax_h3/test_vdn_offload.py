@@ -449,6 +449,7 @@ def test_vdn_rotating_weight_slots(monkeypatch, mode):
     loader._nz_keys = {}
     loader._nz_slots = []
     loader._qkv_nz = {}
+    loader._extra_nz = {}
     loader.device = torch.device("cpu")
     loader.copy_stream = nullcontext()
     loader.num_slots = 2
@@ -697,3 +698,83 @@ def test_resident_int8_is_opt_in_and_requires_automatic_overlay(tmp_path):
     assert AscendVDNOffloadConfig(cache_dir=tmp_path, resident_int8=True).resident_int8
     with pytest.raises(ValueError, match="resident_int8"):
         AscendVDNOffloadConfig(fused_weights_dir=tmp_path, w8a8_weights_dir=tmp_path, resident_int8=True)
+
+
+@pytest.mark.parametrize("qkv", [True, False])
+def test_extra_nz_reuses_output_and_preserves_uncached_bytes(qkv_loader, monkeypatch, qkv):
+    loader = qkv_loader
+    monkeypatch.setenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "12")
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "18" if qkv else "0")
+    loader.activate()
+    prime = 12 + 18 * qkv
+    assert loader.stats["h2d_bytes"] == prime
+    assert len(loader._extra_nz) == 3
+    for step in range(2):
+        with loader.run():
+            for i, offset in enumerate((4, 0, 6)):
+                raw = torch.arange(12, dtype=torch.int8) + 12 * i
+                with loader.layer(i) as layer:
+                    out = layer.attn.out_proj.w8_weight
+                    assert out is loader._extra_nz[f"blocks.{i}.attn.out_proj.w8_weight"]
+                    assert out._vdn_prepared_nz and torch.equal(out.flatten(), raw[-4:] if i == 1 else raw[:4])
+                    assert torch.equal(layer.attn.qkv_proj.w8_weight.flatten(), raw[offset : offset + 6])
+                    slot = loader.gpu_slots[i % 2].view(torch.int8)
+                    gap = (10, 6, 4)[i]
+                    assert torch.equal(slot[gap : gap + 2], raw[gap : gap + 2])
+        assert loader.stats["h2d_bytes"] == prime + (step + 1) * (36 - prime)
+    loader.park_device()
+    assert not loader._extra_nz and not loader._skip_spans
+    loader.activate()
+    assert len(loader._extra_nz) == 3
+
+
+@pytest.mark.parametrize("mode", ["small", "overlap", "no_host", "no_nz"])
+def test_extra_nz_preconditions(qkv_loader, monkeypatch, mode):
+    loader = qkv_loader
+    monkeypatch.setenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "11" if mode == "small" else "12")
+    if mode == "no_host":
+        monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "0")
+    elif mode == "no_nz":
+        loader._runtime.weight_nz = False
+    elif mode == "overlap":
+        loader.blocks[0]["parameters"][1]["buffer_offset"] = 2
+    if mode in ("small", "overlap"):
+        with pytest.raises(ValueError, match="needs 12 bytes|Overlapping"):
+            loader.activate()
+        assert not loader._host_cache
+    else:
+        loader.activate()
+    assert not loader._extra_nz and not loader._skip_spans
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_extra_nz_fused_fc1_keeps_nd_fallback(qkv_loader, monkeypatch, pinned):
+    import sys
+
+    loader = qkv_loader
+    eagle = sys.modules["mindiesd.layers.eagle_ffn_linear"]
+    eagle.eagle_swiglu_available = lambda device: True
+    eagle.eagle_swiglu_nz_shape = lambda shape: shape[::-1]
+    eagle.copy_eagle_swiglu_nz = lambda target, source: target.copy_(source.t())
+    monkeypatch.setenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "12")
+    monkeypatch.setenv("VDN_PREFETCH_PRETRANSPOSE_FC1", str(int(pinned)))
+    loader._runtime.qbmm_swiglu = True
+    for i, block in enumerate(loader.blocks):
+        layer = loader.layers[i]
+        layer.mlp = nn.Module()
+        layer.mlp.fc1 = layer.attn.out_proj
+        old = block["parameters"][1]["runtime_name"]
+        new = f"blocks.{i}.mlp.fc1.w8_weight"
+        block["parameters"][1]["runtime_name"] = new
+        loader.targets[new] = loader.targets.pop(old)
+        loader._offloaded_tensors[new] = loader._offloaded_tensors.pop(old)
+    loader.activate()
+    with loader.run():
+        for i in range(3):
+            raw = torch.arange(12, dtype=torch.int8) + 12 * i
+            expected = (raw[-4:] if i == 1 else raw[:4]).view(2, 2)
+            with loader.layer(i) as layer:
+                fc1 = layer.mlp.fc1.w8_weight
+                assert fc1._vdn_keep_nd and torch.equal(fc1, expected)
+                assert torch.equal(fc1._eagle_swiglu_weight_nz, expected.t())
+    assert loader.stats["h2d_bytes"] == 18 + 12 + 18
