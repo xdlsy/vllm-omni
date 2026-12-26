@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
+from traceback import clear_frames
 from typing import TYPE_CHECKING
 
 import torch
@@ -147,6 +148,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         self._runtime = getattr(getattr(model.blocks[0], "attn", None), "vdn_runtime", None)
         self._nz_slots: list[dict[str, torch.Tensor]] = []
         self._nz_keys: dict[str, str] = {}
+        self._qkv_nz: dict[str, torch.Tensor] = {}
+        self._qkv_spans: dict[int, tuple[int, int]] = {}
         self._transposed: set[str] = set()
         self._source = object()
         self._short_convs: dict[int, nn.Module] = {}
@@ -188,6 +191,59 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 for _ in range(self.num_slots)
             ]
 
+    def _prepare_qkv_nz(self, budget: int) -> None:
+        """Keep one immutable INT8 NZ projection per block until park_device()."""
+        key = "attn.qkv_proj"
+        if budget <= 0 or len(self._host_cache) != len(self.blocks) or not self._nz_slots:
+            return
+        if key not in self._nz_slots[0]:
+            return
+        entries = {
+            i: entry
+            for i, block in enumerate(self.blocks)
+            for entry in block["parameters"]
+            if self._nz_keys.get(entry["runtime_name"]) == key and entry["dtype"] == "I8"
+        }
+        if len(entries) != len(self.blocks):
+            return
+        required = len(entries) * self._nz_slots[0][key].untyped_storage().nbytes()
+        if required > budget:
+            raise ValueError(f"VDN QKV NZ cache needs {required} bytes per worker, budget is {budget}")
+
+        from mindiesd.layers.weight_layout import allocate_nz_weight
+
+        assert self.copy_stream is not None
+        with self.copy_stream:
+            for i, entry in entries.items():
+                start = entry["buffer_offset"]
+                end = start + entry["bytes"]
+                if start < 0 or end > self.blocks[i]["bytes"]:
+                    raise ValueError(f"Invalid QKV byte range for VDN block {i}")
+                if i < self.num_slots:
+                    nz = self._nz_slots[i].pop(key)
+                else:
+                    nz = allocate_nz_weight(tuple(entry["shape"]), torch.int8, self.device)
+                scratch = self._block_tensor(entry, self.gpu_slots[0])
+                scratch.copy_(self._block_tensor(entry, self._host_cache[i]), non_blocking=True)
+                self.stats["h2d_bytes"] += entry["bytes"]
+                nz.copy_(scratch)
+                nz._vdn_prepared_nz = True
+                self._qkv_nz[entry["runtime_name"]] = nz
+                self._qkv_spans[i] = (start, end)
+        self.copy_stream.synchronize()
+
+    def _copy_block(self, index: int, staging: torch.Tensor, weights: torch.Tensor) -> int:
+        span = self._qkv_spans.get(index)
+        if span is None or self.cache is not None:
+            return super()._copy_block(index, staging, weights)
+        start, end = span
+        src, dst = staging.view(torch.uint8), weights.view(torch.uint8)
+        if start:
+            dst[:start].copy_(src[:start], non_blocking=True)
+        if end < src.numel():
+            dst[end : src.numel()].copy_(src[end:], non_blocking=True)
+        return src.numel() - (end - start)
+
     def _transpose_host_fc1(self, block: dict, storage: torch.Tensor) -> None:
         for entry in block["parameters"]:
             name = entry["runtime_name"]
@@ -202,7 +258,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         for entry in block["parameters"]:
             name = entry["runtime_name"]
             key = self._nz_keys.get(name)
-            if key is None:
+            if key is None or name in self._qkv_nz:
                 continue
             target = self._nz_slots[slot][key]
             source = self._block_tensor(entry, weights)
@@ -217,6 +273,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
 
     def _prepared_tensor(self, entry: dict, weights: torch.Tensor, slot: int | None) -> torch.Tensor:
         name = entry["runtime_name"]
+        if name in self._qkv_nz:
+            return self._qkv_nz[name]
         key = self._nz_keys.get(name)
         if key is not None and slot is not None:
             nz = self._nz_slots[slot][key]
@@ -348,6 +406,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         try:
             super().deactivate()
         finally:
+            self._qkv_nz.clear()
+            self._qkv_spans.clear()
             self._nz_slots.clear()
             self._nz_keys.clear()
             if self._read_executor is not None:
@@ -363,9 +423,11 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             budget = int(os.getenv("VDN_PREFETCH_HOST_BUDGET", "0"))
             if budget and not self._host_cache:
                 self._prepare_host_cache(budget)
+            self._prepare_qkv_nz(int(os.getenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")))
             assert self.executor is not None
             self.executor.submit(torch.accelerator.set_device_index, self.device).result()
-        except BaseException:
+        except BaseException as error:
+            clear_frames(error.__traceback__)
             self.deactivate()
             raise
 

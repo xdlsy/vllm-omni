@@ -244,13 +244,18 @@ class FileBackedBlockOffloader:
     def _prepared_tensor(self, entry: dict, weights: torch.Tensor, slot: int | None) -> torch.Tensor:
         return self._block_tensor(entry, weights)
 
+    def _copy_block(self, index: int, staging: torch.Tensor, weights: torch.Tensor) -> int:
+        """Enqueue the upload on the copy stream and return the bytes transferred."""
+        size = self.blocks[index]["bytes"]
+        weights[: size // 2].copy_(staging, non_blocking=True)
+        return size
+
     @torch.inference_mode()
     def _prefetch(
         self, index: int, slot: int, compute_done: torch.Event | None
     ) -> tuple[int, torch.Tensor, torch.Event]:
         assert self.copy_stream is not None
         block = self.blocks[index]
-        size = block["bytes"] // 2
         staging = self._host_block(index, slot)
         weights = self.gpu_slots[slot]
         if self.cache:
@@ -259,11 +264,11 @@ class FileBackedBlockOffloader:
         with self.copy_stream:
             if weights is self.gpu_slots[slot] and compute_done is not None:
                 self.copy_stream.wait_event(compute_done)
-            weights[:size].copy_(staging, non_blocking=True)
+            copied = self._copy_block(index, staging, weights)
             self._prepare_block(block, weights, slot)
             ready.record(self.copy_stream)
         self.h2d_done[slot] = ready
-        self.stats["h2d_bytes"] += block["bytes"]
+        self.stats["h2d_bytes"] += copied
         return slot, weights, ready
 
     def _submit(self, index: int, slot: int) -> None:
