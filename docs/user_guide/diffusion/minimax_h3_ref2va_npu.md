@@ -163,3 +163,18 @@ The initial upload includes each eligible weight. Later transfers skip
 resident weights except when populating a full block cache or preserving the
 ND fallback for fused FC1. Parking releases these weights. No new rounding or
 quantization is applied.
+
+### Keep AdaLN projection weights on the NPU
+
+Set `VDN_PREFETCH_ADALN_BUDGET` in bytes per worker. The default is zero.
+With all blocks pinned in the host cache, this stores the original AdaLN
+projection weights and biases on the device until it is parked. The budget
+covers tensor bytes only. For example, 25 GiB covers 26,020,915,200 bytes
+of AdaLN tensors for the 50-block Ref2VA configuration. Allow separate
+headroom for allocator overhead, activations, staging and any NZ caches.
+An insufficient positive budget raises an error during activation.
+
+Activation uploads the tensors once. Later prefetches skip their bytes
+unless a full block cache needs the complete block. This option works
+independently of weight quantization and the timestep cache. It preserves
+the original projection inputs and does not change timestep lookup.
