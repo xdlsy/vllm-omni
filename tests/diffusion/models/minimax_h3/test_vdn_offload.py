@@ -508,6 +508,8 @@ def qkv_loader(monkeypatch):
     monkeypatch.delenv("VDN_PREFETCH_CPU_SETS", raising=False)
     monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "36")
     monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "18")
+    monkeypatch.delenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", raising=False)
+    monkeypatch.delenv("VDN_PREFETCH_ADALN_BUDGET", raising=False)
     model = nn.Module()
     model.blocks = nn.ModuleList()
     blocks = []
