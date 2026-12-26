@@ -450,6 +450,7 @@ def test_vdn_rotating_weight_slots(monkeypatch, mode):
     loader._nz_slots = []
     loader._qkv_nz = {}
     loader._extra_nz = {}
+    loader._resident_adaln = {}
     loader.device = torch.device("cpu")
     loader.copy_stream = nullcontext()
     loader.num_slots = 2
@@ -780,3 +781,47 @@ def test_extra_nz_fused_fc1_keeps_nd_fallback(qkv_loader, monkeypatch, pinned):
                 assert fc1._vdn_keep_nd and torch.equal(fc1, expected)
                 assert torch.equal(fc1._eagle_swiglu_weight_nz, expected.t())
     assert loader.stats["h2d_bytes"] == 18 + 12 + 18
+
+
+@pytest.mark.parametrize("mode", ["disabled", "small", "no_host", "no_qkv", "both"])
+def test_resident_adaln_is_independent_of_qkv_and_reloads(qkv_loader, monkeypatch, mode):
+    loader = qkv_loader
+    if mode != "disabled":
+        monkeypatch.setenv("VDN_PREFETCH_ADALN_BUDGET", "11" if mode == "small" else "12")
+    if mode == "no_host":
+        monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "0")
+    if mode == "no_qkv":
+        monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")
+    for i, block in enumerate(loader.blocks):
+        entry = block["parameters"][1]
+        old = entry["runtime_name"]
+        new = f"blocks.{i}.adaln_proj.linear.{'bias' if i == 1 else 'weight'}"
+        entry.update(runtime_name=new, dtype="BF16", shape=[2])
+        loader.targets[new] = loader.targets.pop(old)
+        loader._offloaded_tensors[new] = loader._offloaded_tensors.pop(old)
+    if mode == "small":
+        with pytest.raises(ValueError, match="AdaLN cache needs 12 bytes"):
+            loader.activate()
+        assert not loader._resident_adaln and not loader._host_cache
+        return
+    loader.activate()
+    if mode in ("no_host", "disabled"):
+        assert not loader._resident_adaln
+        return
+    prime = 12 + 18 * (mode == "both")
+    assert loader.stats["h2d_bytes"] == prime
+    for step in range(2):
+        with loader.run():
+            for i, block in enumerate(loader.blocks):
+                with loader.layer(i):
+                    entry = block["parameters"][1]
+                    cached = loader._resident_adaln[entry["runtime_name"]]
+                    bound = loader.layers[i].attn.out_proj.w8_weight
+                    source = loader._block_tensor(entry, loader._host_cache[i])
+                    assert bound is cached and bound.data_ptr() != source.data_ptr()
+                    assert torch.equal(bound.view(torch.int8), source.view(torch.int8))
+        assert loader.stats["h2d_bytes"] == prime + (step + 1) * (36 - prime)
+    loader.park_device()
+    assert not loader._resident_adaln and not loader._skip_spans
+    loader.activate()
+    assert len(loader._resident_adaln) == 3

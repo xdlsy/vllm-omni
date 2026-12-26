@@ -151,6 +151,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
         self._qkv_nz: dict[str, torch.Tensor] = {}
         self._qkv_spans: dict[int, tuple[int, int]] = {}
         self._extra_nz: dict[str, torch.Tensor] = {}
+        self._resident_adaln: dict[str, torch.Tensor] = {}
         self._skip_spans: dict[int, list[tuple[int, int]]] = {}
         self._transposed: set[str] = set()
         self._source = object()
@@ -282,6 +283,31 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
                 self._extra_nz[entry["runtime_name"]] = nz
         self.copy_stream.synchronize()
 
+    def _prepare_adaln(self, budget: int) -> None:
+        """Cache the original projection tensors, independent of the timestep cache."""
+        if budget <= 0 or len(self._host_cache) != len(self.blocks):
+            return
+        entries = [
+            (i, entry)
+            for i, block in enumerate(self.blocks)
+            for entry in block["parameters"]
+            if entry["runtime_name"].endswith((".adaln_proj.linear.weight", ".adaln_proj.linear.bias"))
+        ]
+        if not entries:
+            return
+        required = sum(entry["bytes"] for _, entry in entries)
+        if required > budget:
+            raise ValueError(f"VDN AdaLN cache needs {required} bytes per worker, budget is {budget}")
+        for i, entry in entries:
+            self._skip_weight(i, entry)
+        assert self.copy_stream is not None
+        with self.copy_stream:
+            for i, entry in entries:
+                source = self._block_tensor(entry, self._host_cache[i])
+                self._resident_adaln[entry["runtime_name"]] = source.to(self.device, non_blocking=True, copy=True)
+                self.stats["h2d_bytes"] += entry["bytes"]
+        self.copy_stream.synchronize()
+
     def _copy_block(self, index: int, staging: torch.Tensor, weights: torch.Tensor) -> int:
         spans = self._skip_spans.get(index)
         if not spans or self.cache is not None:
@@ -329,6 +355,8 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
 
     def _prepared_tensor(self, entry: dict, weights: torch.Tensor, slot: int | None) -> torch.Tensor:
         name = entry["runtime_name"]
+        if name in self._resident_adaln:
+            return self._resident_adaln[name]
         if name in self._qkv_nz:
             return self._qkv_nz[name]
         key = self._nz_keys.get(name)
@@ -467,6 +495,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             self._qkv_nz.clear()
             self._qkv_spans.clear()
             self._extra_nz.clear()
+            self._resident_adaln.clear()
             self._skip_spans.clear()
             self._nz_slots.clear()
             self._nz_keys.clear()
@@ -486,6 +515,7 @@ class VDNBlockOffloader(FileBackedBlockOffloader):
             self._prepare_qkv_nz(int(os.getenv("VDN_PREFETCH_QKV_NZ_BUDGET", "0")))
             self._skip_spans.update({i: [span] for i, span in self._qkv_spans.items()})
             self._prepare_extra_nz(int(os.getenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "0")))
+            self._prepare_adaln(int(os.getenv("VDN_PREFETCH_ADALN_BUDGET", "0")))
             for spans in self._skip_spans.values():
                 spans.sort()
             assert self.executor is not None
