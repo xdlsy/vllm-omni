@@ -508,6 +508,7 @@ def qkv_loader(monkeypatch):
     monkeypatch.delenv("VDN_PREFETCH_CPU_SETS", raising=False)
     monkeypatch.setenv("VDN_PREFETCH_HOST_BUDGET", "36")
     monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "18")
+    monkeypatch.delenv("VDN_PREFETCH_QKV_PIPELINE", raising=False)
     monkeypatch.delenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", raising=False)
     monkeypatch.delenv("VDN_PREFETCH_ADALN_BUDGET", raising=False)
     model = nn.Module()
@@ -592,9 +593,12 @@ def test_qkv_nz_rejects_out_of_bounds_span(qkv_loader, offset):
     assert not qkv_loader._qkv_nz and not qkv_loader.gpu_slots
 
 
-def test_qkv_nz_failed_activation_releases_partial_cache(qkv_loader, monkeypatch):
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_qkv_nz_failed_activation_releases_partial_cache(qkv_loader, monkeypatch, sp_votes, pipeline):
     import sys
 
+    if pipeline:
+        _enable_qkv_pipeline(qkv_loader, monkeypatch)
     layout = sys.modules["mindiesd.layers.weight_layout"]
     allocate = layout.allocate_nz_weight
     refs = []
@@ -610,6 +614,7 @@ def test_qkv_nz_failed_activation_releases_partial_cache(qkv_loader, monkeypatch
     monkeypatch.setattr(layout, "allocate_nz_weight", fail_third)
     with pytest.raises(torch.OutOfMemoryError) as error:
         qkv_loader.activate()
+    assert sp_votes == [[0, 0]]
     assert error.value.__traceback__ is not None
     assert len(refs) == 2 and all(ref() is None for ref in refs)
     assert not qkv_loader._qkv_spans and not qkv_loader._host_cache
@@ -840,3 +845,181 @@ def test_resident_adaln_is_independent_of_qkv_and_reloads(qkv_loader, monkeypatc
         assert len(loader._resident_adaln) == 6
     finally:
         loader.deactivate()
+
+
+def _enable_qkv_pipeline(loader, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
+
+    monkeypatch.setenv("VDN_PREFETCH_QKV_PIPELINE", "1")
+    monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "36")
+    for i, block in enumerate(loader.layers):
+        attn = block.attn
+        attn.sp_size, attn.local_heads, attn.head_dim = 8, 1, 1
+        attn.split_qkv_aux = True
+        attn.forward_qkv_pipeline = MagicMock()
+        attn.qkv_proj = AscendW8A8Projection(nn.Linear(2, 3, bias=False, device="meta"))
+        loader.targets[f"blocks.{i}.attn.qkv_proj.w8_weight"] = (attn.qkv_proj, "w8_weight")
+
+
+@pytest.fixture
+def sp_votes(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    sp = SimpleNamespace(world_size=8, cpu_group=object())
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(parallel_state, "get_sp_group", lambda: sp)
+    votes = []
+
+    def reduce(ready, *, op, group):
+        assert ready.device.type == "cpu" and group is sp.cpu_group
+        assert op == torch.distributed.ReduceOp.MIN
+        votes.append(ready.tolist())
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    return votes
+
+
+@pytest.mark.parametrize("case", ["checkpoint", "probe", "missing_parts", "late"])
+def test_qkv_pipeline_votes_failure_before_raising(qkv_loader, monkeypatch, sp_votes, case):
+    import sys
+
+    loader = qkv_loader
+    _enable_qkv_pipeline(loader, monkeypatch)
+    if case == "checkpoint":
+        monkeypatch.setattr(loader, "_validate_checkpoint", MagicMock(side_effect=ValueError("invalid checkpoint")))
+    elif case == "probe":
+        layout = sys.modules["mindiesd.layers.weight_layout"]
+        monkeypatch.setattr(layout, "probe_nz_weights", MagicMock(side_effect=RuntimeError("NZ probe failed")))
+    elif case == "missing_parts":
+        prepare = loader._prepare_qkv_nz
+
+        def incomplete_cache(budget, *, pipeline):
+            prepare(budget, pipeline=pipeline)
+            del loader._qkv_nz["blocks.0.attn.qkv_proj.w8_weight"]._vdn_qkv_parts
+
+        monkeypatch.setattr(loader, "_prepare_qkv_nz", incomplete_cache)
+    else:
+        monkeypatch.setenv("VDN_PREFETCH_EXTRA_NZ_BUDGET", "1")
+
+    with pytest.raises(ValueError, match="invalid checkpoint|VDN QKV|VDN extra"):
+        loader.activate()
+    assert sp_votes == [[0, 0]]
+    assert loader.executor is None and not loader.gpu_slots and not loader._host_cache
+    assert not loader._qkv_nz and not loader._nz_slots and not loader._skip_spans
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_qkv_activation_rejects_peer_failure_or_mode_mismatch(qkv_loader, monkeypatch, sp_votes, pipeline):
+    loader = qkv_loader
+    if pipeline:
+        _enable_qkv_pipeline(loader, monkeypatch)
+    reduce = torch.distributed.all_reduce
+    refs = []
+
+    def peer_failure(ready, **kwargs):
+        reduce(ready, **kwargs)
+        for weight in loader._qkv_nz.values():
+            refs.append(weakref.ref(weight))
+            refs.extend(weakref.ref(piece) for piece in getattr(weight, "_vdn_qkv_parts", ()))
+        ready.zero_()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", peer_failure)
+    with pytest.raises(RuntimeError, match="VDN QKV") as error:
+        loader.activate()
+    assert error.value.__traceback__ is not None
+    expected = [0, 1] if pipeline else [1, 0]
+    assert sp_votes == [expected]
+    assert len(refs) == (12 if pipeline else 3) and all(ref() is None for ref in refs)
+    assert loader.executor is None and not loader.gpu_slots and not loader._host_cache
+    assert not loader._qkv_nz and not loader._nz_slots and not loader._skip_spans
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    loader.activate()
+    with loader.run():
+        for index in range(len(loader.layers)):
+            with loader.layer(index) as block:
+                assert hasattr(block.attn.qkv_proj.w8_weight, "_vdn_qkv_parts") is pipeline
+    assert sp_votes == [expected, expected]
+
+
+def test_qkv_activation_does_not_retry_a_failed_collective(qkv_loader, monkeypatch, sp_votes):
+    _enable_qkv_pipeline(qkv_loader, monkeypatch)
+    reduction = MagicMock(side_effect=RuntimeError("group failure"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduction)
+    with pytest.raises(RuntimeError, match="group failure"):
+        qkv_loader.activate()
+    reduction.assert_called_once()
+    assert qkv_loader.executor is None and not qkv_loader._host_cache and not qkv_loader._qkv_nz
+
+
+@pytest.mark.parametrize("case", ["budget", "no_host", "api", "size", "combined", "bias", "width", "scale"])
+def test_qkv_pipeline_rejects_incomplete_setup_before_step(qkv_loader, monkeypatch, sp_votes, case):
+    loader = qkv_loader
+    _enable_qkv_pipeline(loader, monkeypatch)
+    attn = loader.layers[-1].attn
+    if case == "budget":
+        monkeypatch.setenv("VDN_PREFETCH_QKV_NZ_BUDGET", "35")
+    elif case == "no_host":
+        monkeypatch.delenv("VDN_PREFETCH_HOST_BUDGET")
+    elif case == "api":
+        del attn.forward_qkv_pipeline
+    elif case == "size":
+        attn.sp_size = 1
+    elif case == "combined":
+        attn.split_qkv_aux = False
+    elif case == "bias":
+        attn.qkv_proj.bias = torch.zeros(3)
+    elif case == "width":
+        attn.head_dim = 2
+    else:
+        attn.qkv_proj.w8_scale = torch.ones(2)
+    with pytest.raises(ValueError, match="VDN QKV"):
+        loader.activate()
+    assert sp_votes == [[0, 0]]
+    assert not loader._qkv_nz and not loader.gpu_slots
+
+
+def test_qkv_pipeline_loads_once_and_releases_parts(qkv_loader, monkeypatch):
+    loader = qkv_loader
+    _enable_qkv_pipeline(loader, monkeypatch)
+    loader.activate()
+    assert loader.stats["h2d_bytes"] == 18
+    refs = []
+    with loader.run():
+        for i in range(3):
+            with loader.layer(i) as layer:
+                weight = layer.attn.qkv_proj.w8_weight
+                assert torch.equal(torch.cat(weight._vdn_qkv_parts, dim=1), weight)
+                refs.extend(weakref.ref(piece) for piece in weight._vdn_qkv_parts)
+                del weight
+    assert loader.stats["h2d_bytes"] == 36
+    assert len(refs) == 9 and all(ref() is not None for ref in refs)
+    loader.park_device()
+    assert all(ref() is None for ref in refs)
+
+
+def test_qkv_pipeline_quantizes_once_and_matches_full_projection(monkeypatch):
+    import sys
+
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
+
+    projection = AscendW8A8Projection(nn.Linear(4, 12, bias=False, device="meta"))
+    projection.w8_weight = torch.arange(48, dtype=torch.int8).reshape(4, 12)
+    projection.w8_weight._vdn_prepared_nz = True
+    projection.w8_weight._vdn_qkv_parts = tuple(y.contiguous() for y in projection.w8_weight.chunk(3, dim=1))
+    projection.w8_scale = torch.arange(1, 13, dtype=torch.float32)
+    x = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
+    quant = MagicMock(return_value=(x.to(torch.int8), torch.tensor([1.0, 2.0])))
+
+    def multiply(a, b, scale, *, pertoken_scale, output_dtype):
+        return (a.float().mm(b.float()) * scale * pertoken_scale[:, None]).to(output_dtype)
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_dynamic_quant=quant, npu_quant_matmul=multiply))
+    reference = projection(x)[0]
+    quant.reset_mock()
+    project = projection.project_qkv_parts(x, 2, 2)
+    parts = [project(i) for i in range(3)]
+    assert all(part.shape == (2, 2, 2) for part in parts)
+    assert torch.equal(torch.stack(parts, 1).flatten(1), reference)
+    quant.assert_called_once()
+    assert torch.equal(quant.call_args.args[0], x)

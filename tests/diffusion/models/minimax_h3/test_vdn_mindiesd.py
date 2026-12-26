@@ -310,6 +310,52 @@ def test_forward_reads_the_replaced_projections(sdk, window):
     assert [tuple(tensor.shape) for tensor in layer.calls[0][1:4]] == [(ROWS, HEADS, DIM)] * 3
 
 
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_sp8_forward_dispatches_resident_w8a8_qkv(sdk, window, monkeypatch, pipeline):
+    from vllm_omni.diffusion.models.minimax_h3.npu.vdn_quantization import AscendW8A8Projection
+
+    monkeypatch.setattr(sdk, "get_sequence_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(sdk, "get_sp_group", lambda: SimpleNamespace(ulysses_group=object()))
+    monkeypatch.setattr(vdnh3.current_omni_platform, "is_npu", lambda: True)
+    layer = install(resolve("fla_npu", **OFFLOAD))
+    width = HEADS * DIM
+    projection = AscendW8A8Projection(nn.Linear(HIDDEN, 3 * width, bias=False, device="meta"))
+    layer.qkv_proj = projection
+    weight = torch.arange(HIDDEN * 3 * width).reshape(HIDDEN, -1).remainder(11).to(torch.int8)
+    weight._vdn_prepared_nz = True
+    if pipeline:
+        weight._vdn_qkv_parts = tuple(part.contiguous() for part in weight.chunk(3, dim=1))
+    projection.w8_weight = weight
+    projection.w8_scale = torch.arange(1, 3 * width + 1, dtype=torch.float32)
+    x = torch.arange(ROWS // 8 * HIDDEN, dtype=torch.bfloat16).view(-1, HIDDEN)
+    inputs = packed(window)
+    calls = []
+
+    def multiply(values, matrix, scale, *, pertoken_scale, output_dtype):
+        calls.append(matrix.shape)
+        return (values.float().mm(matrix.float()) * scale * pertoken_scale[:, None]).to(output_dtype)
+
+    def split_forward(self, hidden_states, project_one, *, rope, layout):
+        assert pipeline
+        self.calls.append((hidden_states, *(project_one(i) for i in range(3)), rope, layout))
+        return hidden_states
+
+    npu = SimpleNamespace(npu_dynamic_quant=lambda t: (t.to(torch.int8), torch.ones(len(t))), npu_quant_matmul=multiply)
+    monkeypatch.setitem(sys.modules, "torch_npu", npu)
+    monkeypatch.setattr(SDKLayer, "forward_qkv_pipeline", split_forward, raising=False)
+    if pipeline:
+        monkeypatch.setattr(layer, "prepare_frame_stats", lambda *a, **kw: pytest.fail("packed path"))
+    result = layer(x, **inputs)
+    assert result is (x if pipeline else layer.sentinel)
+    assert calls == ([(HIDDEN, width)] * 3 if pipeline else [(HIDDEN, 3 * width)])
+    [(hidden, q, k, v, rope, layout)] = layer.calls
+    assert hidden is x and rope is inputs["rope_table"]
+    assert layout == {"used": ROWS, "text_len": 3, "video_start": 8, "grid": (2, 2, 4)}
+    assert all(part.shape == (ROWS // 8, HEADS, DIM) for part in (q, k, v))
+    expected = (x.float().mm(weight.float()) * projection.w8_scale).to(x.dtype)
+    assert torch.equal(torch.stack((q, k, v), dim=1).flatten(1), expected)
+
+
 @pytest.mark.parametrize(
     "overrides",
     [
