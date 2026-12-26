@@ -477,9 +477,16 @@ class VDNRuntimeConfig(BaseModel):
     laser_reuse_kv: bool = False
     laser_batch_q: bool = False
     kv_layout: Literal["contiguous", "paged"] = "contiguous"
+    bsa_sparsity: float | None = Field(default=None, ge=0, lt=1)
     fused_linear_output: bool = False
     verify_linear_output: bool = False
     linear_output_rounding: Literal["fp32", "bf16"] = "fp32"
+
+    @model_validator(mode="after")
+    def validate_paging(self):
+        if (self.kv_layout == "paged") != (self.bsa_sparsity is not None):
+            raise ValueError("kv_layout='paged' and bsa_sparsity must be set together")
+        return self
 
 
 def resolve_vdn_attention(
@@ -488,10 +495,10 @@ def resolve_vdn_attention(
     """Use MindIE-SD for Ascend VDN, leaving other platforms native unless explicitly requested."""
     additional = getattr(od_config, "additional_config", None) or {}
     linear = additional.get(VDN_MINDIESD)
+    options = VDNRuntimeConfig.model_validate(additional.get("minimax_h3_vdn_runtime", {}))
     is_npu = current_omni_platform.is_npu()
     if linear is None and (checkpoint is None or not is_npu):
-        runtime = additional.get("minimax_h3_vdn_runtime")
-        if isinstance(runtime, Mapping) and runtime.get("kv_layout") == "paged":
+        if options.kv_layout == "paged":
             raise ValueError("Paged VDN requires MindIE-SD delegation and a VDN-H3 checkpoint")
         return None
     if checkpoint is None:
@@ -503,7 +510,7 @@ def resolve_vdn_attention(
         arch(),
         linear_backend=linear,
         streaming=VDN_OFFLOAD in additional,
-        options=VDNRuntimeConfig.model_validate(additional.get("minimax_h3_vdn_runtime", {})),
+        options=options,
         spec=_resolve_dit_attention_spec(od_config),
     )
 
