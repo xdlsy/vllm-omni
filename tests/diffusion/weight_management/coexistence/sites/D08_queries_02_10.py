@@ -8,4 +8,6 @@ SITES = (
     "vllm_omni/diffusion/weight_management/components.py::component_paths",
     "vllm_omni/diffusion/weight_management/components.py::lora_target_paths",
     "vllm_omni/diffusion/weight_management/components.py::fully_resident",
+    "vllm_omni/diffusion/registry.py::initialize_model",
+    "vllm_omni/diffusion/registry.py::_apply_sequence_parallel_if_enabled",
 )
