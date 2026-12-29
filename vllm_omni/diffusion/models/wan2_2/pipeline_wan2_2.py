@@ -469,6 +469,7 @@ class Wan22Pipeline(
         *,
         od_config: OmniDiffusionConfig,
         prefix: str = "",
+        ipc_structure_only: bool = False,
     ):
         super().__init__()
         self.od_config = od_config
@@ -522,6 +523,11 @@ class Wan22Pipeline(
             getattr(od_config, "stage_role", None),
             getattr(od_config, "model_stage", None),
         )
+        if ipc_structure_only:
+            from vllm_omni.diffusion.weight_management.loader.context import current_context
+
+            if current_context() is None or self.stage_role != DiffusionStageRole.FULL:
+                raise ValueError("IPC requires a full pipeline in a structure context")
         role = self.stage_role.value
         self.encode_only = not role_loads_component(role, "dit")
         load_encoder = role_loads_component(role, "encoder")
@@ -594,19 +600,30 @@ class Wan22Pipeline(
                 prefetch_list=component_subfolders,
                 local_files_only=local_files_only,
             )
-            self.text_encoder = from_pretrained_with_prefetch(
-                UMT5EncoderModel.from_pretrained,
-                model,
-                subfolder="text_encoder",
-                prefetch_list=component_subfolders,
-                local_files_only=local_files_only,
-                torch_dtype=dtype,
-            ).to(self.device)
+            if ipc_structure_only:
+                config = UMT5EncoderModel.config_class.from_pretrained(
+                    model, subfolder="text_encoder", local_files_only=True
+                )
+                self.text_encoder = UMT5EncoderModel._from_config(config, dtype=dtype).eval()
+            else:
+                self.text_encoder = from_pretrained_with_prefetch(
+                    UMT5EncoderModel.from_pretrained,
+                    model,
+                    subfolder="text_encoder",
+                    prefetch_list=component_subfolders,
+                    local_files_only=local_files_only,
+                    torch_dtype=dtype,
+                ).to(self.device)
         else:
             self.tokenizer = None
             self.text_encoder = None
         if not load_vae:
             self.vae = None
+        elif ipc_structure_only:
+            config = DistributedAutoencoderKLWan.load_config(model, subfolder="vae", local_files_only=True)
+            self.vae = DistributedAutoencoderKLWan.from_config(config).to(dtype=dtype).eval()
+            # Normally performed by DistributedAutoencoderKLWan.from_pretrained.
+            self.vae.init_distributed()
         else:
             self.vae = from_pretrained_with_prefetch(
                 DistributedAutoencoderKLWan.from_pretrained,

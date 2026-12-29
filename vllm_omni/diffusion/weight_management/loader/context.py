@@ -48,6 +48,11 @@ def swap_meta_parameter(parameter: nn.Parameter, dtype: torch.dtype | None = Non
     if parameter.is_meta and (dtype is None or parameter.dtype == dtype):
         return
     tensor = torch.empty_like(parameter, device="meta", dtype=dtype or parameter.dtype)
+    swap_parameter_storage(parameter, tensor)
+
+
+def swap_parameter_storage(parameter: nn.Parameter, tensor: torch.Tensor) -> None:
+    """Keep module references and parameter subclass metadata when changing storage."""
     parameter_type = type(parameter)
     if parameter_type.__new__ is nn.Parameter.__new__:
         replacement = nn.Parameter.__new__(parameter_type, tensor, requires_grad=parameter.requires_grad)

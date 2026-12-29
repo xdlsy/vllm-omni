@@ -2094,7 +2094,10 @@ class DiffusionWorker:
         # Drop the local runner only after its background services are stopped.
         # Tensor finalizers must run before release_pools(), otherwise the
         # singleton keeps allocations visible to the next sleep-enabled worker.
+        ipc_session = getattr(model_runner, "_ipc_weight_session", None)
         del model_runner
+        if ipc_session is not None:
+            ipc_session.close()
         owns_sleep_pool = getattr(self, "_owns_sleep_pool", False)
         if owns_sleep_pool:
             try:

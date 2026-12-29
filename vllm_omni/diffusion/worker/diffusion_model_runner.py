@@ -619,6 +619,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             raise RuntimeError(
                 "A weight-sharing load was already attempted; tear down the sharing group before retrying."
             )
+        import os
+
+        ipc_socket = os.getenv("VLLM_OMNI_EXPERIMENTAL_WEIGHT_SOCKET")
+        if ipc_socket:
+            from vllm_omni.diffusion.weight_management.ipc_cache import require_supported
+
+            if getattr(self, "_ipc_weight_session", None) is not None:
+                raise RuntimeError("Close the current IPC session before loading another pipeline")
+            require_supported(self.od_config, load_format, self.device)
         shared_group = getattr(self.od_config, "weight_sharing", None)
         if shared_group is not None and load_format not in (None, "default"):
             raise ValueError(f"shared-backbone loading requires load_format='default', got {load_format!r}")
@@ -686,13 +695,18 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # whitelisted namespace, so module-level helpers are not reachable here.
         with memory_pool_context_fn("weights") if memory_pool_context_fn is not None else nullcontext():
             with DeviceMemoryProfiler() as m:
-                self.pipeline = model_loader.load_model(
-                    load_device=load_device,
-                    load_format=load_format,
-                    custom_pipeline_name=custom_pipeline_name,
-                    device=self.device,
-                    weight_sharing_backend=weight_sharing_backend,
-                )
+                if ipc_socket:
+                    from vllm_omni.diffusion.weight_management.ipc_cache import attach_pipeline
+
+                    self.pipeline, self._ipc_weight_session = attach_pipeline(self.od_config, ipc_socket)
+                else:
+                    self.pipeline = model_loader.load_model(
+                        load_device=load_device,
+                        load_format=load_format,
+                        custom_pipeline_name=custom_pipeline_name,
+                        device=self.device,
+                        weight_sharing_backend=weight_sharing_backend,
+                    )
                 if initialize_lora is not None and getattr(self.pipeline, "requires_early_lora_init", False) is True:
                     initialize_lora()
         time_after_load = time.perf_counter()
