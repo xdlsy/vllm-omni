@@ -40,6 +40,7 @@ assert not [name for name in sys.modules if any(name == p or name.startswith(p +
     "module_name,class_name,custom",
     [
         ("vllm_omni.diffusion.models.magi2.modeling_magi2", "Magi2PreviewTransformer", False),
+        ("vllm_omni.diffusion.models.magi2.modeling", "Magi2Transformer", False),
         ("vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer", "MiniMaxH3DiTModel", True),
         ("vllm_omni.diffusion.models.minimax_h3.encoder", "MiniMaxH3Qwen3VLEncoder", True),
         ("vllm_omni.diffusion.models.cosmos3.transformer_cosmos3", "Cosmos3VFMTransformer", True),
