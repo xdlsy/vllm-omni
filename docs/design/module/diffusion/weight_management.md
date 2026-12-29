@@ -123,9 +123,6 @@ destination. Close the loader after consumption, including on failure.
 Cache reclamation waits for a later read or closure and only advises full
 pages inside selected storage ranges. Torch views already carry their
 storage offset. Transient memory accounting only includes real storage.
-The startup factory, destination writer and finalization are separate
-integration steps. This stage does not enable end-to-end unified startup.
-
 See `test_construct_api.py`, `test_hf_entry.py`, `test_reader.py`,
 `test_reader_scheduling.py`, `test_checkpoint_formats.py` and
 `test_torch_sources.py` under `tests/diffusion/weight_management/loader/`.
@@ -200,7 +197,7 @@ For sharded units, `flatten_shard_unit()` divides each dtype group into
 equal whole-element segments, padding the last segment as needed. Host
 groups start on page boundaries. The layout reports pages touched by
 the local segment separately from cold-start, staging and transient
-requirements. A thin load writes only owned ranges and requires fixed
+requirements. A thin load retains the owned pages and requires fixed
 tensor layouts. A full load reserves space for all segments before trimming.
 Group binding checks the planned rank and size against the process group.
 
@@ -359,3 +356,22 @@ The module layout keeps convolution filters aligned to 16 bytes. A
 preceding small bias can otherwise change the cuDNN kernel choice and
 BF16 rounding. The transfer ring uses independent storage for identity
 checks so it can overlap them with copies while guarding payload reuse.
+
+## Writing and finalization
+
+The loader derives read order and ownership from the placement plan.
+Before writing a native checkpoint it checks the expected manifest and
+prepares adapter and quantization metadata. During thin loading, a tensor
+wholly outside the rank's range has a meta destination. When an ordinary
+tensor spans a boundary, the writer fills the full CPU view. After the
+write, host storage queues pages wholly outside the local range for
+reclamation. Quantization producers with partial output support can
+write just the owned interval.
+
+Finalization checks the resulting tensor metadata before the runtime can
+commit. Diffusers and HSDP have dedicated paths for wrapping and
+finalization. Fixed adapters and dynamic slots participate in the
+catalog. A dynamic adapter change invalidates cached projections through
+the weight generation counter. See `tests/diffusion/weight_management/loader/`
+for bounded reads, final manifests, online quantization, HSDP and overlay
+tests.

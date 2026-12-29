@@ -22,7 +22,7 @@ from vllm_omni.diffusion.weight_management.components import ComponentDecl, decl
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PreflightError
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
-from vllm_omni.diffusion.weight_management.loader.loader import ReaderPlan, UnifiedLoader
+from vllm_omni.diffusion.weight_management.loader.loader import UnifiedLoader
 from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 from vllm_omni.diffusion.weight_management.loader.reader import NativeReader
 
@@ -526,18 +526,21 @@ def test_loader_preflight_lifecycle_and_no_empty_success(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(loader, "_construct", construct)
     model, catalog = loader.build_structure()
+
+    def placement(component, name):
+        host = SimpleNamespace(
+            sharded={component: SimpleNamespace(cold_start="thin")},
+            units=[SimpleNamespace(backend="sharded", tensors=(name,))],
+        )
+        unit = SimpleNamespace(roots=("part",), transport=SimpleNamespace(value="allgather"))
+        return SimpleNamespace(host_request=lambda: host, units={"part": unit})
+
     with pytest.raises(PreflightError, match="thin loading"):
-        loader.preflight(catalog, ReaderPlan(thin_components=frozenset({"absent"})))
+        loader.preflight(catalog, placement("absent", "part.weight"))
     with pytest.raises(PreflightError, match="sharded tensor names"):
-        loader.preflight(catalog, ReaderPlan(sharded_names=frozenset({"missing.weight"})))
-    plan = ReaderPlan(
-        unit_roots=(("part",),),
-        bounded=True,
-        thin_components=frozenset({"dit"}),
-        sharded_names=frozenset({"part.weight"}),
-    )
-    result = loader.preflight(catalog, plan)
-    assert result.sharded_names == plan.sharded_names
+        loader.preflight(catalog, placement("dit", "missing.weight"))
+    result = loader.preflight(catalog, placement("dit", "part.weight"))
+    assert result.sharded_names == {"part.weight"}
     assert result.expected_manifest.entries[0].name == "part.weight"
     assert result.content_identities.keys() == {"dit"}
     with pytest.raises(LifecycleError, match="once"):
