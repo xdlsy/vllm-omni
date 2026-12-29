@@ -32,16 +32,41 @@ def _receive(conn: Connection, limit: int) -> bytes:
     return conn.recv_bytes(limit)
 
 
+@torch.no_grad()
+def _export_bindings(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Pack dense 3D convolution weights into codec-compatible ND storage once per owner."""
+    import torch_npu
+
+    bindings: dict[str, torch.Tensor] = {}
+    packed: dict[int, torch.Tensor] = {}
+    storage_uses: dict[int, set[int]] = {}
+    for tensor in tensors.values():
+        storage_uses.setdefault(tensor.untyped_storage()._cdata, set()).add(id(tensor))
+    for key, tensor in tensors.items():
+        if tensor.device.type != "npu":
+            raise ValueError(f"Expected device-resident weights and buffers, got {tensor.device} for {key}")
+        value = tensor.detach()
+        if str(torch_npu.get_npu_format(value)) == "NCDHW":
+            # Repacking distinct views independently would break their storage alias.
+            if not value.is_contiguous() or value.storage_offset() or len(storage_uses[value.untyped_storage()._cdata]) > 1:
+                raise ValueError(f"Cannot repack a strided or shared NCDHW view: {key}")
+            if id(tensor) not in packed:
+                base = torch.empty(value.numel(), dtype=value.dtype, device=value.device)
+                view = base.as_strided(value.shape, value.stride())
+                view.copy_(value)
+                packed[id(tensor)] = view
+            value = packed[id(tensor)]
+        bindings[key] = value
+    if packed:
+        logger.info("Repacked %d NCDHW tensors (%d bytes)", len(packed), sum(t.nbytes for t in packed.values()))
+    return bindings
+
+
 def serve(model: torch.nn.Module, config: OmniDiffusionConfig, revision: str, address: str) -> None:
     if "ipc_structure_only" not in inspect.signature(type(model).__init__).parameters:
         raise ValueError("Pipeline has no IPC structure constructor")
     spec, tensors = describe(model, config, revision)
-    # Standard byte carriers require ordinary tensors. detach retains the storage.
-    bindings = {}
-    for key, tensor in tensors.items():
-        if tensor.device.type != "npu":
-            raise ValueError(f"Expected device-resident weights and buffers, got {tensor.device} for {key}")
-        bindings[key] = tensor.detach()
+    bindings = _export_bindings(tensors)
     codec = TorchNpuIpcCodec()
     validate_spec(spec)
     codec.inspect(bindings, spec, context(uuid4().hex))

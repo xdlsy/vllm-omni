@@ -1,6 +1,6 @@
 # Experimental NPU weight owner for sequential diffusion candidates
 
-Development branch only. No hardware, correctness or performance validation has been run.
+Development branch only. A single-device Wan smoke test is described below. Other configurations are unverified.
 Base commit f03a15bf3 from upstream PR #13267 supplies StructureContext and the read trap.
 This branch uses those construction primitives with legacy runner startup. It does
 not migrate Wan to the complete unified writer, host storage or offloader.
@@ -61,8 +61,23 @@ is needed for a full reload. No automatic fallback or scheduler is installed.
   stops dispatching. Stop the candidate first, then terminate and recreate the
   owner. A lost receipt cannot safely be treated as a confirmed release.
 - The codec requires supported ND/NCHW device allocations and runtime UUIDs.
+  The owner repacks contiguous zero-offset NCDHW tensors into ND once and keeps
+  the originals. Distinct views sharing the storage are rejected. This adds
+  memory proportional to the affected weights (about 234 MiB on the test model).
   CPU buffers, non-native allocations or unsupported subclasses may block export.
 - Another pipeline must implement ipc_structure_only=True, reproduce the registered
   tensor structure without reading payloads, and restore process-local initialization.
   The shared transport has no model-name dispatch. Unregistered tensors, storage
   views cached outside modules and custom post-load hooks require model review.
+
+## Single-device smoke test
+
+On one Ascend 910B3, a local Wan 1.3B pipeline with BF16 eager execution
+generated a 128 x 128 five-frame clip in two denoising steps (seed 42).
+The first fresh process replaced the self-attention QKV split with slices.
+A second process used the original split. Both attached to the same owner,
+executed the instrumented method 60 times each and matched a saved native
+output exactly. The test used DiffusionWorker directly, without HTTP serving.
+The older test image needed compatibility edits for unused KV planning and
+multi-rank imports. These edits are outside this branch. The smoke test does
+not establish quality across workloads or an end-to-end service speedup.
