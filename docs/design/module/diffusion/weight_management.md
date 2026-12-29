@@ -280,3 +280,28 @@ Capacity is a separate observation. The sampler takes the smallest readable
 headroom among visible cgroup ancestors with finite limits, accounting for
 reclaimable file pages. Without a usable limit it tries MemAvailable. Missing
 capacity remains unknown. See `tests/diffusion/weight_management/host/test_record.py`.
+
+## Unified resident Offloader
+
+The planner assigns a single owner to each movable tensor. It resolves
+selectors against registered roots and computes the device budget before
+allocation. Resident entries stay on device. Module transfers use call
+boundaries, and layer transfers reuse ring buffers in declared execution
+order. A layer unit can select its root with an empty relative path or
+match one child segment with a wildcard. Each participating rank must
+agree on the collective signature before the first transfer.
+
+The transaction retains host mappings and registration handles until
+transfers complete. Commit installs hooks, binds cache generation and
+publishes residency for compilation. An abort unwinds staged resources.
+After an unsafe collective failure, the worker rejects further use of the
+runtime. The opt-in backend remains separate from legacy dispatch.
+
+See `tests/diffusion/weight_management/offload/test_planner.py`,
+`test_module_transaction.py` and `test_ring_allgather_multiproc.py` in the
+same directory for budget, rollback and reconstruction checks.
+
+The module layout keeps convolution filters aligned to 16 bytes. A
+preceding small bias can otherwise change the cuDNN kernel choice and
+BF16 rounding. The transfer ring uses independent storage for identity
+checks so it can overlap them with copies while guarding payload reuse.
