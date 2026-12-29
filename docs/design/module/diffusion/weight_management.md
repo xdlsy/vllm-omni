@@ -357,6 +357,21 @@ preceding small bias can otherwise change the cuDNN kernel choice and
 BF16 rounding. The transfer ring uses independent storage for identity
 checks so it can overlap them with copies while guarding payload reuse.
 
+### Module placement planning
+
+A module transfer must cover all tensors in its unit, including tied
+storage. The planner accounts for rounding, alignment, and staging when
+direct host registration is unavailable. Placement is fixed before hooks
+are installed.
+
+### AllGather unit runtime
+
+Ranks verify the group and collective signature before consuming a ring
+slot. The runtime waits for the device transfer and collective before
+exposing a complete unit. If execution fails after collective submission,
+buffers that may still be in use stay alive until process exit. The worker
+must exit instead of scheduling further collectives on that group.
+
 ## Writing and finalization
 
 The loader derives read order and ownership from the placement plan.
@@ -375,3 +390,61 @@ catalog. A dynamic adapter change invalidates cached projections through
 the weight generation counter. See `tests/diffusion/weight_management/loader/`
 for bounded reads, final manifests, online quantization, HSDP and overlay
 tests.
+
+## Startup and execution
+
+The default backend remains legacy. With unified loading, the worker
+uses one resolved policy for construction, host admission, device
+placement and request execution. Ranks confirm readiness before writes
+and confirm commit before compilation. A failure before handoff closes
+the startup transaction. The model runner owns the committed runtime
+and enters its execution scope for each request or step.
+
+Weight reports distinguish host mappings, physical memory samples and
+device resources. Summing per-process resident bytes can count a shared
+mapping more than once. Use the proportional memory fields when comparing
+workers. See `tests/diffusion/weight_management/test_startup_faults.py`
+and `tests/metrics/test_weight_memory_exporter.py`.
+
+Shared audio decoder parameters have multiple checkpoint names. The
+loader validates the values for those aliases and writes the underlying
+storage once. The video decoder stages its module before the ranks agree
+to enter decoder collectives. For image conditioning, the Wan encoder
+rounds weights to the constructor dtype before promoting them to FP32.
+
+## MAGI-2 Base checkpoint ownership
+
+For the released `sand-ai/MAGI-2` BF16 pipeline, each sequence-parallel worker
+owns a different range of MoE heads. With rank-local layer offload the
+catalog records the SP rank on `transformer`. Gathering entire layers across
+SP ranks would mix unrelated expert banks, so the pipeline rejects that policy.
+
+To share the replicated weights across SP ranks, select these two layer groups
+with the unified backend.
+
+```json
+{
+  "components": {
+    "transformer": {"mode": "layer", "weight_transfer": "allgather", "units": ["dense"]},
+    "moe": {"mode": "layer", "weight_transfer": "rank-local", "units": ["banks"]},
+    "text_encoder": {"mode": "module"},
+    "vae": {"mode": "module"}
+  }
+}
+```
+
+This policy assigns the SP shard group to `moe`. Each of the 36 MoE MLP
+roots forms one local transfer unit. The empty relative path in its unit
+group selects the root itself. A wildcard matches one child path segment.
+The remaining 40 attention modules and four dense MLPs use AllGather.
+Hyperconnection weights stay resident. AllGather shards host storage for
+the selected units. The workers still have distinct full-model layouts,
+so they cannot share an entire host weight file through a common memfd.
+
+The unified pipeline routes the truncated Qwen3.5 language model and its vision
+backbone, Wan encoder, Turbo decoder and audio VAE through the loader. The
+audio statistics file belongs to the audio VAE and is outside the indexed
+transformer tensors. Use module offload for text and codec components.
+Reference and VAE encoder parallel groups must each have size one. See
+`tests/diffusion/models/magi2/test_unified_base.py` and
+`tests/diffusion/weight_management/loader/test_magi2_base.py`.

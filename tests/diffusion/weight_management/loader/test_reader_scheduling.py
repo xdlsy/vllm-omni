@@ -13,6 +13,7 @@ from vllm.config.load import LoadConfig
 
 from tests.diffusion.weight_management.loader.test_reader import context_for, prepare
 from vllm_omni.diffusion.model_loader.construct import WeightSource
+from vllm_omni.diffusion.weight_management import observability as obs
 from vllm_omni.diffusion.weight_management.components import ComponentDecl, declare_components
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext
@@ -74,10 +75,12 @@ def test_only_eligible_reads_use_configured_workers(tmp_path, monkeypatch, mode)
         assert reader._executor is None
 
 
-def test_meta_copy_reports_zero_and_explicit_meta_fallback_reports_actual_bytes(tmp_path, caplog, mocker):
+def test_meta_copy_reports_zero_and_explicit_meta_fallback_reports_actual_bytes(tmp_path, caplog, monkeypatch, mocker):
     save_file({"weight": torch.ones(2, 2)}, tmp_path / "weights.safetensors")
     model, catalog, declaration = prepare(tmp_path, (WeightSource(str(tmp_path)),))
-    prefix = "meta_materialized component=dit bytes="
+    monkeypatch.setattr(obs, "_context", obs._context)
+    obs.bind_context(7, 1, 3)
+    prefix = "[weight-management][stage 7][rank 1/3][startup] meta_materialized component=dit bytes="
     with StructureContext() as context, caplog.at_level(logging.INFO):
         reader = NativeReader(context_for(tmp_path), context.trap)
         payload = mocker.spy(reader, "_payload")

@@ -890,7 +890,9 @@ class Magi2MultiHeadMoE(nn.Module):
         self.router_rows = self.padded_heads * tp.world_size * self.num_experts
         self.router = nn.Module()
         self.router.weight = nn.Parameter(torch.empty(self.router_rows, self.d_head, dtype=torch.float32))
-        self.router.register_buffer("expert_bias", torch.zeros(self.router_rows, dtype=torch.float32))
+        device = torch.get_default_device()
+        bias = torch.zeros(self.router_rows, dtype=torch.float32, device="cpu" if device.type == "meta" else device)
+        self.router.register_buffer("expert_bias", bias)
         self.online_fp8 = config.online_fp8
         dtype = (
             torch.float8_e4m3fn
@@ -1390,7 +1392,9 @@ def _freq_bands(num_bands: int) -> torch.Tensor:
     """
 
     exponent = torch.arange(0, num_bands, dtype=torch.int64, device="cpu").to(torch.float32) / num_bands
-    return (1.0 / (10000.0**exponent)).to(torch.get_default_device())
+    bands = 1.0 / (10000.0**exponent)
+    device = torch.get_default_device()
+    return bands if device.type == "meta" else bands.to(device)
 
 
 class Magi2FourierRope(nn.Module):

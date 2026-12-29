@@ -107,6 +107,12 @@ def is_unified(config: object) -> bool:
 def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
     """Return offload facts for legacy or unified configuration."""
     if is_unified(config):
+        from vllm_omni.diffusion.weight_management.policy import cached_policy
+
+        policy = cached_policy(config)
+        if policy is not None:
+            return policy.execution_facts()
+
         return ExecutionOffloadFacts(
             enabled=False,
             weight_collectives=False,

@@ -63,6 +63,7 @@ from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
@@ -80,8 +81,10 @@ from .configuration import MAGI2_DEFAULT_ASPECT_RATIO as MAGI2_DEFAULT_ASPECT_RA
 from .data_proxy import Magi2References, Magi2Sequence
 from .parallel import get_magi2_replica_group
 from .pipeline_magi2 import (
+    _agree_stage,
     _env_flag,
     _Magi2StagedComponent,
+    _Magi2UnifiedComponent,
     _PeakReservedMonitor,
     _resolve_request_seed,
 )
@@ -239,6 +242,8 @@ def _validate_base_topology(od_config: OmniDiffusionConfig) -> tuple[int, RainFu
     sp = validate_parallel(parallel, MAGI2_CONFIG)
     ranks = sp * (parallel.tensor_parallel_size or 1)
     rp, ve = _reference_degrees(od_config)
+    if using_unified_weights() and (rp != 1 or ve != 1):
+        raise ValueError("MAGI-2 unified loading requires a single reference and VAE encoder rank")
     if rp * ve > ranks or ranks % ve or (hsdp_dp and rp * ve > 1):
         raise ValueError(
             "MAGI-2 requires reference groups × VAE encoder size <= TP × SP, "
@@ -461,6 +466,24 @@ def _use_reference_latent_scale(vae: nn.Module) -> None:
         vae._latent_inv_std.copy_(inv_std.to(vae._latent_inv_std))
 
 
+class _UnifiedAuxiliary(_Magi2UnifiedComponent):
+    """Run codec and text methods through the component's managed forward hooks."""
+
+    def encode(self, value: torch.Tensor | str, groups: list[dict[str, Any]] | None = None) -> torch.Tensor:
+        if isinstance(value, str):
+            return self(lambda encoder: encoder.encode(value, groups))
+        return self(lambda encoder: encoder.encode(value))
+
+    def decode(self, latent: torch.Tensor) -> torch.Tensor:
+        return self(lambda decoder: decoder.decode(latent))
+
+    def encode_video(self, pixels: torch.Tensor, *, use_sample: bool) -> torch.Tensor:
+        return self(lambda vae: vae.encode_video(pixels, use_sample=use_sample))
+
+    def decode_video(self, latent: torch.Tensor) -> torch.Tensor:
+        return self(lambda vae: vae.decode_video(latent))
+
+
 class Magi2VideoPipeline(
     Magi2WeightsMixin,
     nn.Module,
@@ -492,6 +515,7 @@ class Magi2VideoPipeline(
     _vae_modules: ClassVar[list[str]] = ["image_vae", "video_decoder", "audio_vae"]
     _moe_precision: str | None = None
     _flashinfer_packed: bool = False
+    _unified_weights: bool = False
     _offload_plan: OffloadPlan = OffloadPlan(
         on_demand_component_paths=frozenset({"text_encoder", "image_vae", "video_decoder", "audio_vae"}),
         block_attrs={"transformer": ("block",)},
@@ -506,6 +530,7 @@ class Magi2VideoPipeline(
         if not od_config.model:
             raise ValueError("MAGI-2 requires od_config.model")
         self._sequence_parallel_size, rainfusion = _validate_base_topology(od_config)
+        self._unified_weights = using_unified_weights()
         cache_gib = _pipeline_arg(od_config, "magi2_dlo_cache_gib", 0)
         if type(cache_gib) is not int or cache_gib < 0:
             raise ValueError("magi2_dlo_cache_gib must be a non-negative integer per worker")
@@ -610,7 +635,8 @@ class Magi2VideoPipeline(
         )
         config = _base_transformer_config(od_config)
         config.validate()
-        self.transformer = build_base_transformer(config, od_config)
+        with torch.device("meta") if self._unified_weights else nullcontext():
+            self.transformer = build_base_transformer(config, od_config)
         dense_patterns = _DENSE_WEIGHT_PATTERNS
         if self.transformer.int4_checkpoint is not None:
             self._offload_plan = self.transformer.int4_checkpoint.offload_plan(self._offload_plan)
@@ -687,11 +713,22 @@ class Magi2VideoPipeline(
                     fused_rms_norm=not self.deterministic and current_omni_platform.is_cuda(),
                     reference_scale=self.deterministic,
                 )
-        pin_memory = execution_offload_facts(od_config).pin_memory
-        self.text_encoder = _Magi2StagedComponent(text_encoder, self.device_str, pin_memory=pin_memory)
-        self.image_vae = _Magi2StagedComponent(image_vae, self.device_str, pin_memory=pin_memory)
-        self.video_decoder = _Magi2StagedComponent(video_decoder, self.device_str, pin_memory=pin_memory)
-        self.audio_vae = _Magi2StagedComponent(audio_vae, self.device_str, pin_memory=pin_memory)
+
+        def wrap(module: nn.Module) -> _UnifiedAuxiliary | _Magi2StagedComponent:
+            if self._unified_weights:
+                return _UnifiedAuxiliary(module)
+            return _Magi2StagedComponent(
+                module, self.device_str, pin_memory=execution_offload_facts(od_config).pin_memory
+            )
+
+        self.text_encoder = wrap(text_encoder)
+        self.image_vae = wrap(image_vae)
+        self.video_decoder = wrap(video_decoder)
+        self.audio_vae = wrap(audio_vae)
+        if self._unified_weights:
+            from .unified_build import declare_base_components
+
+            declare_base_components(self)
 
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
@@ -700,7 +737,7 @@ class Magi2VideoPipeline(
                 revision=None,
                 prefix="transformer.",
                 fall_back_to_pt=False,
-                weight_name_patterns=dense_patterns,
+                weight_name_patterns=None if self._unified_weights else dense_patterns,
             )
         ]
         self.setup_diffusion_pipeline_profiler(
@@ -731,7 +768,7 @@ class Magi2VideoPipeline(
         logger.info("MAGI-2 runs its transformer eagerly; torch.compile is not applied.")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load the dense tensors from ``weights`` and this rank's expert rows from the checkpoint directory."""
+        """Unified streams expose lazy expert slices. Only legacy needs a separate expert reader."""
 
         plan = self._offload_plan
         controller = getattr(self, "_dlo_residency_controller", None)
@@ -750,7 +787,9 @@ class Magi2VideoPipeline(
         started = time.perf_counter()
         loaded = self.transformer.load_weights(
             stripped_weights(),
-            expert_checkpoint_dir=str(Path(self.checkpoint_root) / MAGI2_TRANSFORMER_SUBFOLDER),
+            expert_checkpoint_dir=None
+            if self._unified_weights
+            else str(Path(self.checkpoint_root) / MAGI2_TRANSFORMER_SUBFOLDER),
         )
         if self._moe_precision is not None:
             from .weight_loading import prepare_flashinfer_moe
@@ -768,7 +807,10 @@ class Magi2VideoPipeline(
     # -- staging and rank communication -------------------------------------
 
     @contextmanager
-    def _component_on_device(self, component: _Magi2StagedComponent):
+    def _component_on_device(self, component: _Magi2StagedComponent | _UnifiedAuxiliary):
+        if isinstance(component, _UnifiedAuxiliary):
+            yield component
+            return
         swapped = self._make_room_for_encoder() if component is self.text_encoder else None
         try:
             component.load_to_device()
@@ -906,31 +948,8 @@ class Magi2VideoPipeline(
                 conditions["ref_audios"] = [audio_vae.encode(torch.from_numpy(read())).float().cpu() for read in tracks]
         return conditions
 
-    @contextmanager
     def _agree_stage(self, stage: str, group: GroupCoordinator | None = None):
-        """Propagate local failures before a peer can start its next collective."""
-        if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
-            yield
-            return
-        from vllm_omni.diffusion.distributed.parallel_state import get_world_group
-
-        coordinator = group if group is not None else get_world_group()
-        error = None
-        try:
-            yield
-        except Exception as exc:
-            error = exc
-        errors: list[tuple[str, bool] | None] = [None] * coordinator.world_size
-        local = None if error is None else (str(error), isinstance(error, OmniClientError))
-        with torch.inference_mode(False):
-            dist.all_gather_object(errors, local, group=coordinator.cpu_group)
-        for rank, info in enumerate(errors):
-            if info is not None:
-                if rank == coordinator.rank_in_group and error is not None:
-                    raise error
-                message, client_error = info
-                error_cls = OmniClientError if client_error else RuntimeError
-                raise error_cls(f"MAGI-2 {stage} failed on rank {rank}: {message}")
+        return _agree_stage(stage, group)
 
     def _parallel_text(self, prompt: str, media: _RequestMedia) -> torch.Tensor | None:
         from vllm_omni.diffusion.distributed.parallel_state import get_text_encoder_tp_group
@@ -1265,8 +1284,12 @@ class Magi2VideoPipeline(
                 with self._agree_stage("stage Turbo decoder") if self._distributed_video_decode else nullcontext():
                     decoder = stack.enter_context(self._component_on_device(self.video_decoder))
                     inputs = latent[None].to(self.device_str, torch.bfloat16)
+                    if self._distributed_video_decode and isinstance(decoder, _UnifiedAuxiliary):
+                        decoder(lambda _: None)
                     if self._distributed_video_decode and inputs.is_cuda and current_omni_platform.is_cuda():
-                        self._configure_turbo_video_decoder(decoder)
+                        self._configure_turbo_video_decoder(
+                            decoder.module if isinstance(decoder, _UnifiedAuxiliary) else decoder
+                        )
                 decoded = decoder.decode(inputs)
                 if not self._is_output_rank:
                     return None

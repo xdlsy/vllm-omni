@@ -150,18 +150,32 @@ class Magi2TextEncoder(nn.Module):
         super().__init__()
         from transformers import AutoProcessor, Qwen3_5Model
 
+        from vllm_omni.diffusion.model_loader.construct import WeightSource, declare_weights, is_building_structure
+
         self.processor = AutoProcessor.from_pretrained(model_path, local_files_only=local_files_only)
         # Some Qwen3.5 checkpoints store the template only in tokenizer_config.json.
         if not self.processor.chat_template:
             self.processor.chat_template = self.processor.tokenizer.chat_template
         if not self.processor.chat_template:
             raise ValueError("MAGI-2 requires a Qwen3.5 chat template on the processor or tokenizer")
-        self.model = Qwen3_5Model.from_pretrained(
-            model_path,
-            dtype=dtype,
-            attn_implementation="sdpa",
-            local_files_only=local_files_only,
-        )
+        if is_building_structure():
+            from transformers import Qwen3_5Config
+
+            config = Qwen3_5Config.from_pretrained(model_path, local_files_only=local_files_only)
+            self.model = Qwen3_5Model._from_config(config, dtype=dtype, attn_implementation="sdpa")
+            unused = tuple(f"model.language_model.layers.{i}.*" for i in range(FEATURE_LAYER + 1, NUM_DECODER_LAYERS))
+            declare_weights(
+                self.model,
+                sources=WeightSource(model_path, exclude=unused),
+                rules="transformers.Qwen3_5Model",
+            )
+        else:
+            self.model = Qwen3_5Model.from_pretrained(
+                model_path,
+                dtype=dtype,
+                attn_implementation="sdpa",
+                local_files_only=local_files_only,
+            )
         text = self.model.config.text_config
         if text.num_hidden_layers != NUM_DECODER_LAYERS or text.hidden_size != FEATURE_DIM:
             raise ValueError(

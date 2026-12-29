@@ -17,6 +17,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.component_staging import execution_offload_facts
+from vllm_omni.diffusion.weight_management.components import layer_unit_groups, using_unified_weights
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -144,6 +145,20 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
         raise ValueError("MAGI-2 accepts dense PEFT adapters only with lora_application=merged")
     if lora == "merged" and (quantized or hsdp or placement.enabled):
         raise ValueError("MAGI-2 merged LoRA requires resident, unquantized weights without HSDP")
+    if using_unified_weights():
+        if placement.weight_collectives and (
+            layer_unit_groups(od_config, allgather=True) != {"transformer": ("dense",)}
+            or layer_unit_groups(od_config, allgather=False).get("moe") != ("banks",)
+        ):
+            raise ValueError(
+                "MAGI-2 SP ranks own different expert banks. Use rank-local weight transfer or select "
+                "AllGather only for transformer units=['dense'] and rank-local moe units=['banks']."
+            )
+        if hsdp or quantized or flashinfer_precision(od_config) is not None or lora == "merged":
+            raise ValueError("MAGI-2 unified loading requires native BF16 weights without HSDP or merged LoRA")
+        if getattr(parallel, "text_encoder_tp_size", 1) not in (None, 1):
+            raise ValueError("MAGI-2 unified loading requires text_encoder_tp_size=1")
+        return
     if hsdp:
         if tp != 1 or placement.enabled:
             raise ValueError("MAGI-2 HSDP requires TP1 without offload")
