@@ -70,6 +70,26 @@ is needed for a full reload. No automatic fallback or scheduler is installed.
   The shared transport has no model-name dispatch. Unregistered tensors, storage
   views cached outside modules and custom post-load hooks require model review.
 
+## Optional standby interpreter
+
+A supervisor can run the installed `ipc_standby.py` by absolute path with a
+private directory argument. Start at most one while the service starts.
+It imports torch, torch_npu, vLLM, transformers and diffusers, then publishes
+`ready.json` with its PID and preload duration. It checks for premature Omni
+imports and NPU initialization before readiness and again before dispatch.
+
+Send one newline-delimited JSON object on stdin with the resolved Python CLI
+`argv`, log `directory`, environment overrides in `env`, and the parent of
+the candidate package in `source`. Use a trusted local CLI matching the same
+Python interpreter. The process becomes the service in place. Child processes
+need the candidate path in PYTHONPATH too. Close stdin to abandon an idle
+standby. This protocol does not preload a model, an HTTP listener or an NPU
+context. It is unsuitable for replacing the preloaded dependencies.
+
+On clean release the owner atomically replaces the socket's sibling
+`.released` file with the confirmed session ID. A supervisor must check that
+specific ID before reusing the owner. A stale file or EOF is insufficient.
+
 ## Single-device smoke test
 
 On one Ascend 910B3, a local Wan 1.3B pipeline with BF16 eager execution

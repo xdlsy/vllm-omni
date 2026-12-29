@@ -7,6 +7,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import os
+import weakref
 from dataclasses import dataclass
 from multiprocessing.connection import Client, Connection
 from pathlib import Path
@@ -22,7 +23,8 @@ from vllm_omni.distributed.weight_sharing import ImportedWeights, TorchIpcBacken
 from vllm_omni.distributed.weight_sharing.contracts import Identity, SessionContext, TensorSpec, WeightSpec
 from vllm_omni.distributed.weight_sharing.torch_npu_ipc_codec import _device_uuid
 
-from .loader.context import StructureContext, swap_parameter_storage
+from .errors import ConstructionError
+from .loader.context import StructureContext, swap_meta_parameter, swap_parameter_storage
 from .startup import is_unified
 
 MAX_MESSAGE = 64 * 1024 * 1024
@@ -109,10 +111,21 @@ class ImportSession:
     connection: Connection
     backend: TorchIpcBackend
     imported: ImportedWeights
+    modules: tuple[weakref.ReferenceType[nn.Module], ...]
 
     def close(self) -> None:
         gc.collect()
         result = self.backend.close_import(self.imported)
+        if result.status == "HELD":
+            # Inline serving can retain the pipeline beyond worker shutdown.
+            # close_import already synchronized the device. Detach registered
+            # parameters, then let the backend check for any external views.
+            for ref in self.modules:
+                if (module := ref()) is not None:
+                    for parameter in module.parameters(recurse=False):
+                        swap_meta_parameter(parameter)
+            gc.collect()
+            result = self.backend.close_import(self.imported)
         if result.status != "CLOSED" or result.receipt is None:
             raise RuntimeError(f"Cannot release imported weights: {result.status}")
         with self.connection:
@@ -144,10 +157,22 @@ def _bind(model: nn.Module, tensors: dict[str, torch.Tensor], spec: WeightSpec, 
 
 
 def attach_pipeline(config: OmniDiffusionConfig, path: str) -> tuple[nn.Module, ImportSession]:
-    from vllm_omni.diffusion.registry import initialize_model
-
     address = private_socket(path)
     revision = checkpoint_id(config)
+    try:
+        return _attach_pipeline(config, address, revision)
+    except (ConstructionError, TypeError, ValueError, NotImplementedError) as exc:
+        # The supervisor retries only after this process exits, in a new
+        # interpreter without the IPC socket. Never retry an inference.
+        refusal = os.getenv("VLLM_OMNI_IPC_REFUSAL_FILE")
+        if refusal:
+            Path(refusal).write_text(type(exc).__name__, encoding="ascii")
+        raise
+
+
+def _attach_pipeline(config: OmniDiffusionConfig, address: str, revision: str) -> tuple[nn.Module, ImportSession]:
+    from vllm_omni.diffusion.registry import initialize_model
+
     with StructureContext() as structure, set_default_torch_dtype(config.dtype):
         model = initialize_model(config, model_init_kwargs={"ipc_structure_only": True})
         structure.check_violations()
@@ -174,7 +199,8 @@ def attach_pipeline(config: OmniDiffusionConfig, path: str) -> tuple[nn.Module, 
         conn.send_bytes(imported.receipt)
         expect(conn, b"attached")
         _bind(model, tensors, spec, imported)
-        return model, ImportSession(conn, backend, imported)
+        modules = tuple(weakref.ref(m) for m in model.modules() if m._parameters)
+        return model, ImportSession(conn, backend, imported, modules)
     except BaseException:
         conn.close()
         raise

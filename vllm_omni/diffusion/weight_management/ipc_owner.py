@@ -64,6 +64,7 @@ def _export_bindings(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor
 
 def serve(model: torch.nn.Module, config: OmniDiffusionConfig, revision: str, address: str) -> None:
     if "ipc_structure_only" not in inspect.signature(type(model).__init__).parameters:
+        Path(address).with_suffix(".unsupported").touch()
         raise ValueError("Pipeline has no IPC structure constructor")
     spec, tensors = describe(model, config, revision)
     bindings = _export_bindings(tensors)
@@ -92,6 +93,11 @@ def serve(model: torch.nn.Module, config: OmniDiffusionConfig, revision: str, ad
                 if checkpoint_id(config) != revision:
                     raise RuntimeError("Checkpoint changed while owner was running")
                 _share_once(conn, bindings, spec, ctx)
+                # Publish only after the backend has verified the release receipt.
+                released = Path(address).with_suffix(".released")
+                tmp = released.with_suffix(".tmp")
+                tmp.write_text(ctx.identity.session_id, encoding="ascii")
+                tmp.replace(released)
 
 
 def _share_once(
